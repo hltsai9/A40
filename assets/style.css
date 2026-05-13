@@ -42,6 +42,8 @@ html, body {
   line-height: 1.65;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+  overflow-x: hidden;          /* never allow a stray wide child to scroll the page */
+  max-width: 100%;
 }
 
 a { color: var(--accent); text-decoration: none; }
@@ -310,6 +312,8 @@ code {
   padding: 1px 6px;
   border-radius: 4px;
   border: 1px solid var(--border);
+  overflow-wrap: anywhere;     /* long URLs / flags wrap rather than overflow */
+  word-break: break-word;
 }
 pre {
   background: var(--code-bg);
@@ -467,20 +471,7 @@ kbd {
   border-radius: 4px;
 }
 
-/* ---------- Responsive ---------- */
-@media (max-width: 980px) {
-  .layout { grid-template-columns: 1fr; }
-  .sidebar {
-    position: relative;
-    height: auto;
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-  }
-  .main { padding: 32px 22px 60px; }
-  .hero { padding: 26px 22px; }
-  .hero h1 { font-size: 32px; }
-  h1 { font-size: 28px; }
-}
+/* Responsive rules live in the consolidated @media blocks at the bottom of this file. */
 
 /* =====================================================
    Interactivity (added by assets/script.js)
@@ -931,31 +922,47 @@ body.tour-active .read-progress  { z-index: 200; }
   .sidebar {
     position: fixed;
     top: 0;
-    left: -100%;
+    left: -300px;                                    /* clears the box-shadow when closed */
     width: 280px;
     height: 100vh;
     border-right: 1px solid var(--border);
     border-bottom: 0;
     z-index: 50;
     overflow-y: auto;
-    transition: left 0.25s cubic-bezier(0.2, 0.9, 0.25, 1);
-    box-shadow: 8px 0 24px rgba(0, 0, 0, 0.4);
+    padding-top: 60px;                               /* drop brand below the hamburger */
+    transition: left 0.25s cubic-bezier(0.2, 0.9, 0.25, 1),
+                box-shadow 0.25s ease;
+    box-shadow: none;                                /* shadow only when open */
   }
-  body.menu-open .sidebar { left: 0; }
+  body.menu-open .sidebar {
+    left: 0;
+    box-shadow: 8px 0 24px rgba(0, 0, 0, 0.45);
+  }
 
   .main {
-    padding: 60px 22px 60px; /* leave room for hamburger */
+    padding: 60px 18px 60px;                         /* leave room for the hamburger */
+    min-width: 0;                                    /* allow children to shrink */
   }
-  .content { max-width: 100%; }
+  .content { max-width: 100%; min-width: 0; }
 
-  .hero { padding: 24px 18px; }
-  .hero h1 { font-size: 28px; }
-  .hero p.lead { font-size: 16px; }
-  .hero .cta { display: block; margin: 6px 0; text-align: center; }
+  .page-head { padding-bottom: 14px; margin-bottom: 20px; }
+  .page-head h1 { word-wrap: break-word; }
 
-  h1 { font-size: 26px; }
-  h2 { font-size: 21px; }
-  .js-section-header h2 { font-size: 21px; }
+  .hero { padding: 22px 16px; }
+  .hero h1 { font-size: 26px; }
+  .hero p.lead { font-size: 15px; }
+  .hero .cta {
+    display: block;
+    width: 100%;
+    margin: 8px 0;
+    text-align: center;
+    box-sizing: border-box;
+  }
+
+  h1 { font-size: 24px; }
+  h2 { font-size: 20px; }
+  .js-section-header { padding: 12px 4px 10px; margin-top: 28px; }
+  .js-section-header h2 { font-size: 20px; }
   .js-section.collapsed .js-section-header h2 { font-size: 15px; }
 
   .reading-toolbar {
@@ -963,26 +970,33 @@ body.tour-active .read-progress  { z-index: 200; }
     gap: 6px;
     padding: 6px 8px;
     margin-bottom: 22px;
+    top: 8px;
   }
   .rt-btn {
     padding: 6px 10px;
     font-size: 12px;
+    flex: 0 1 auto;
   }
   .rt-btn .rt-label { display: inline; }
-  .rt-info { font-size: 11px; width: 100%; text-align: right; margin-left: 0; }
+  .rt-info { display: none; }                        /* hide section counter to save row */
 
   .feature-grid, .card-grid { grid-template-columns: 1fr; }
+  .feature, .card { padding: 16px; }
+
+  .toc { padding: 12px 14px; font-size: 14px; }
+  .toc ul { padding-left: 18px; }
 
   .diagram {
     font-size: 11px;
     padding: 12px;
     line-height: 1.45;
+    max-width: 100%;
   }
-  pre { font-size: 12px; padding: 12px; }
-  .table-wrap { font-size: 13px; }
+  pre { font-size: 12px; padding: 12px; max-width: 100%; }
+  .table-wrap { font-size: 13px; max-width: 100%; }
   thead th, tbody td { padding: 8px 10px; }
 
-  .page-nav { flex-direction: column; }
+  .page-nav { flex-direction: column; gap: 8px; }
   .page-nav a { max-width: 100%; }
   .page-nav a.next { text-align: left; align-items: flex-start; }
 
@@ -994,7 +1008,7 @@ body.tour-active .read-progress  { z-index: 200; }
     bottom: 0;
     width: 100%;
     max-width: 100%;
-    max-height: 70vh;
+    max-height: 75vh;
     border-radius: 16px 16px 0 0;
     transform: translateY(120%);
   }
@@ -1003,26 +1017,69 @@ body.tour-active .read-progress  { z-index: 200; }
   .tour-body { padding: 14px 16px 6px; }
   .tour-foot { padding: 10px 14px 14px; }
 
+  /* No negative margins on the spotlight — keep it inside the viewport */
   body.tour-active .js-section.tour-current {
-    margin: 16px -8px;
+    margin: 14px 0;
     padding: 4px 10px 12px;
+    box-shadow:
+      0 0 0 2px var(--accent),
+      0 0 18px rgba(118, 185, 0, 0.3);
   }
 }
 
 @media (max-width: 560px) {
-  .main { padding: 56px 14px 50px; }
+  .main { padding: 56px 12px 50px; }
+  .page-head { padding-bottom: 12px; margin-bottom: 16px; }
   h1 { font-size: 22px; }
   h2 { font-size: 19px; }
   .js-section-header h2 { font-size: 19px; }
-  .hero h1 { font-size: 24px; }
-  .lead { font-size: 15px; }
+  .hero { padding: 18px 14px; border-radius: 10px; }
+  .hero h1 { font-size: 22px; }
+  .lead, .hero p.lead { font-size: 14px; }
 
-  /* Hide button labels, keep icons on the toolbar for very small screens */
-  .rt-btn[data-action="focus"] .rt-label,
+  .reading-toolbar { gap: 4px; padding: 6px; }
+  .rt-btn { padding: 5px 8px; font-size: 11px; }
   .rt-btn[data-action="expand"] .rt-label,
-  .rt-btn[data-action="collapse"] .rt-label { }
+  .rt-btn[data-action="collapse"] .rt-label,
+  .rt-btn[data-action="focus"] .rt-label { display: none; }
+  .rt-btn[data-action="expand"]::after  { content: "Expand"; }
+  .rt-btn[data-action="collapse"]::after { content: "Collapse"; }
+  .rt-btn[data-action="focus"]::after    { content: "Focus"; }
 
-  .tour-questions li { font-size: 13px; padding: 7px 10px; }
+  .toc { padding: 10px 12px; font-size: 13px; }
+  .diagram { font-size: 10px; padding: 10px; }
+  pre { font-size: 11.5px; padding: 10px; }
+  thead th, tbody td { padding: 7px 8px; font-size: 12.5px; }
+
+  .feature, .card { padding: 14px; }
+  .card .value { font-size: 20px; }
+
+  .callout { padding: 10px 12px; }
+
+  .tour-questions li { font-size: 13px; padding: 7px 10px; padding-left: 12px; }
   .tour-title { font-size: 16px; }
   .tour-context { font-size: 13px; }
+}
+
+/* Very small phones (≤ 380px) — final safety net */
+@media (max-width: 380px) {
+  .main { padding: 56px 10px 50px; }
+  .brand .title { font-size: 13px; }
+  .brand .subtitle { font-size: 10px; }
+  h1 { font-size: 20px; }
+  .hero h1 { font-size: 20px; }
+  h2, .js-section-header h2 { font-size: 17px; }
+  pre, .diagram { font-size: 10.5px; }
+  thead th, tbody td { padding: 6px 7px; font-size: 12px; }
+  .page-nav a { padding: 12px 14px; }
+  .tour-foot { flex-direction: column; }
+  .tour-btn { width: 100%; }
+}
+
+/* Hint that wide tables / diagrams are horizontally scrollable on touch */
+.table-wrap,
+.diagram,
+pre {
+  scrollbar-width: thin;
+  -webkit-overflow-scrolling: touch;
 }

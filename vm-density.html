@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Node Density: 1 vs 2 VMs · A40 K8s Lab</title>
+<link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+<div class="layout">
+
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">A40</div>
+      <div>
+        <div class="title">A40 K8s Lab</div>
+        <div class="subtitle">3× DL380 · KubeVirt</div>
+      </div>
+    </div>
+
+    <div class="nav-group-label">Getting Started</div>
+    <nav class="nav">
+      <a href="index.html"><span class="num">0</span>Overview</a>
+    </nav>
+
+    <div class="nav-group-label">Foundation</div>
+    <nav class="nav">
+      <a href="a40.html"><span class="num">1</span>The A40 GPU</a>
+      <a href="architecture.html"><span class="num">2</span>Cluster Architecture</a>
+      <a href="ha.html"><span class="num">3</span>High Availability</a>
+      <a href="vm-density.html" class="active"><span class="num">4</span>Node Density (1 vs 2 VMs)</a>
+    </nav>
+
+    <div class="nav-group-label">GPU on Kubernetes</div>
+    <nav class="nav">
+      <a href="gpu-usage.html"><span class="num">5</span>Using GPU Resources</a>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <div class="content">
+
+      <div class="page-head">
+        <div class="eyebrow">Chapter 4 · Foundation</div>
+        <h1>Node Density: 1 VM vs. 2 VMs per Bare Metal</h1>
+        <p class="lead">
+          Before you install Kubernetes, decide how to slice each DL380. You can
+          run K8s directly on the metal, or carve each server into VMs with a
+          hypervisor underneath and run K8s nodes <em>inside those VMs</em>. The
+          most common questions are <strong>one K8s-node VM per server</strong>
+          (3 nodes total) vs. <strong>two K8s-node VMs per server</strong>
+          (6 nodes total). This page weighs them honestly.
+        </p>
+      </div>
+
+      <div class="toc">
+        <div class="label">On this page</div>
+        <ul>
+          <li><a href="#scope">What "VM per bare metal" means here</a></li>
+          <li><a href="#a">Configuration A — 1 VM per server (3 K8s nodes)</a></li>
+          <li><a href="#b">Configuration B — 2 VMs per server (6 K8s nodes)</a></li>
+          <li><a href="#side-by-side">Side-by-side comparison</a></li>
+          <li><a href="#gpu">GPU passthrough &amp; NUMA implications</a></li>
+          <li><a href="#quorum">Quorum &amp; failure-domain math</a></li>
+          <li><a href="#overhead">Overhead: CPU, RAM, network, ops</a></li>
+          <li><a href="#maintenance">Upgrades &amp; maintenance</a></li>
+          <li><a href="#hybrid">Hybrid &amp; "splitting differently"</a></li>
+          <li><a href="#recommendation">Recommendation for your lab</a></li>
+        </ul>
+      </div>
+
+      <h2 id="scope">What "VM per bare metal" means here</h2>
+      <p>The question only makes sense if you put a <strong>hypervisor underneath Kubernetes</strong>:</p>
+      <div class="diagram">  ┌────────────────────── DL380 Gen10+ (bare metal) ───────────────────────┐
+  │                                                                        │
+  │  ┌──── Hypervisor (KVM/libvirt, Proxmox VE, ESXi, Hyper-V) ──────────┐  │
+  │  │                                                                  │  │
+  │  │   ┌──── VM-A: K8s node ────┐   ┌──── VM-B: K8s node ────┐         │  │
+  │  │   │  kubelet, containerd  │   │  kubelet, containerd  │          │  │
+  │  │   │  KubeVirt virt-handler│   │  KubeVirt virt-handler│          │  │
+  │  │   │  pods, KubeVirt VMs   │   │  pods, KubeVirt VMs   │          │  │
+  │  │   │  PCI-passthrough A40  │   │  PCI-passthrough A40  │          │  │
+  │  │   └───────────────────────┘   └───────────────────────┘          │  │
+  │  │                                                                  │  │
+  │  └──────────────────────────────────────────────────────────────────┘  │
+  └────────────────────────────────────────────────────────────────────────┘</div>
+      <p>If you skip the hypervisor and install K8s directly on the metal, the question collapses — you simply have <strong>3 nodes, period</strong>. That's also a valid (and simpler) choice, covered briefly in <a href="#hybrid">§ Hybrid</a>.</p>
+      <div class="callout">
+        <div class="label">Why ever put a hypervisor under K8s?</div>
+        <p>Snapshots and clones of the whole K8s node, easier OS/kernel rollback, the ability to test cluster upgrades on a clone without touching production, and the flexibility to run a few non-Kubernetes workloads (a router VM, an iSCSI target, a Windows AD controller) right next to the cluster. The price is overhead and one more layer to debug.</p>
+      </div>
+
+      <h2 id="a">Configuration A — 1 VM per server (3 K8s nodes)</h2>
+      <div class="diagram">  ┌────────── DL380-01 ─────────┐  ┌────────── DL380-02 ─────────┐  ┌────────── DL380-03 ─────────┐
+  │                             │  │                             │  │                             │
+  │  Hypervisor                 │  │  Hypervisor                 │  │  Hypervisor                 │
+  │  ┌─────────────────────────┐│  │  ┌─────────────────────────┐│  │  ┌─────────────────────────┐│
+  │  │  K8s node-01            ││  │  │  K8s node-02            ││  │  │  K8s node-03            ││
+  │  │  ~60 vCPU, ~480 GB RAM  ││  │  │  ~60 vCPU, ~480 GB RAM  ││  │  │  ~60 vCPU, ~480 GB RAM  ││
+  │  │  2 × A40 (passthrough)  ││  │  │  2 × A40 (passthrough)  ││  │  │  2 × A40 (passthrough)  ││
+  │  │  cp + worker            ││  │  │  cp + worker            ││  │  │  cp + worker            ││
+  │  └─────────────────────────┘│  │  └─────────────────────────┘│  │  └─────────────────────────┘│
+  └─────────────────────────────┘  └─────────────────────────────┘  └─────────────────────────────┘
+              etcd: 3 members      |     Ceph mons: 3      |    nvidia.com/gpu allocatable: 2 per node</div>
+      <p>One big VM per server takes nearly all the hardware. The hypervisor exists mainly for <em>snapshot/clone/restore</em> — not for partitioning.</p>
+
+      <h3>Pros</h3>
+      <ul>
+        <li><strong>Both A40s in one node.</strong> Tensor-parallel training across 2 GPUs on the same PCIe root complex — no cross-host PCIe hops, no Ethernet shuffles.</li>
+        <li><strong>Single NUMA story per K8s node.</strong> Each K8s node corresponds to a real machine, so Topology Manager + CPU Manager work cleanly: pin a pod's CPU, memory, and GPU to one socket without worrying about VM-imposed boundaries.</li>
+        <li><strong>Minimal virtualization overhead.</strong> One big VM ≈ bare metal performance. KVM passes through almost everything.</li>
+        <li><strong>Canonical quorum:</strong> 3 etcd members, 3 Ceph mons, 3 control-plane replicas. Textbook HA math: tolerate 1 loss.</li>
+        <li><strong>Fewer OS instances</strong> to patch, monitor, harden, license, and backup (3 vs. 6).</li>
+        <li><strong>Simpler networking:</strong> 1 VM ↔ 1 host bond. No internal bridge fan-out, no shared NIC contention.</li>
+        <li><strong>Cleaner per-node sizing:</strong> 60+ vCPU and ~480 GB RAM per K8s node means you almost never have "fits-on-no-node" scheduling fails for large KubeVirt VM workloads.</li>
+      </ul>
+
+      <h3>Cons</h3>
+      <ul>
+        <li><strong>Coarse failure domain.</strong> Losing one K8s node loses 2 A40s and ~480 GB of RAM at once. With 3 nodes total, that's 33% of cluster capacity gone.</li>
+        <li><strong>Less topology spread.</strong> Three replicas with <code>topologySpreadConstraints</code> max out at one-per-host — that's the spread limit you can ever get.</li>
+        <li><strong>No room to separate control plane from workers.</strong> If a noisy GPU workload OOM-kills the kubelet, you also took down an apiserver/etcd member.</li>
+        <li><strong>Maintenance is binary.</strong> Draining a K8s node drains <em>everything</em> on that physical server. There's no "drain just the GPU half".</li>
+        <li><strong>Hypervisor underneath gains you less.</strong> Snapshotting a 480 GB VM is expensive and slow; the very feature you added the hypervisor for becomes painful.</li>
+      </ul>
+
+      <h2 id="b">Configuration B — 2 VMs per server (6 K8s nodes)</h2>
+      <div class="diagram">  ┌─────────── DL380-01 ──────────┐  ┌─────────── DL380-02 ──────────┐  ┌─────────── DL380-03 ──────────┐
+  │  Hypervisor                   │  │  Hypervisor                   │  │  Hypervisor                   │
+  │  ┌─────────┐   ┌─────────┐   │  │  ┌─────────┐   ┌─────────┐   │  │  ┌─────────┐   ┌─────────┐   │
+  │  │ node-01a│   │ node-01b│   │  │  │ node-02a│   │ node-02b│   │  │  │ node-03a│   │ node-03b│   │
+  │  │ socket-0│   │ socket-1│   │  │  │ socket-0│   │ socket-1│   │  │  │ socket-0│   │ socket-1│   │
+  │  │ 1 × A40 │   │ 1 × A40 │   │  │  │ 1 × A40 │   │ 1 × A40 │   │  │  │ 1 × A40 │   │ 1 × A40 │   │
+  │  │ cp + w  │   │ worker  │   │  │  │ cp + w  │   │ worker  │   │  │  │ cp + w  │   │ worker  │   │
+  │  └─────────┘   └─────────┘   │  │  └─────────┘   └─────────┘   │  │  └─────────┘   └─────────┘   │
+  └───────────────────────────────┘  └───────────────────────────────┘  └───────────────────────────────┘
+                       etcd: 3 members on "a" nodes  |  6 schedulable workers  |  6 × A40 distributed</div>
+      <p>Each server is split along NUMA lines: socket 0 → VM "a", socket 1 → VM "b". Each VM gets one A40, half the cores, half the RAM. You end up with 6 K8s nodes.</p>
+
+      <h3>Pros</h3>
+      <ul>
+        <li><strong>Finer failure domain.</strong> One bad VM (or VM update gone wrong) takes out 1 GPU and ~240 GB — not 2 GPUs and ~480 GB.</li>
+        <li><strong>Better topology spread.</strong> 6 nodes means a Deployment with <code>maxSkew: 1</code> can place up to 6 replicas, one each — across 3 actual servers.</li>
+        <li><strong>Role separation is easy:</strong> use the "a" VMs as control-plane + worker, and the "b" VMs as worker-only (taint them <code>workload=gpu</code>). Now a noisy training job can't trip etcd.</li>
+        <li><strong>NUMA-aligned by construction.</strong> Pin each VM to one socket. The A40 it owns is on that socket's PCIe root complex. Every pod inside that VM is automatically NUMA-clean — no Topology Manager gymnastics required.</li>
+        <li><strong>Live-migration friendlier.</strong> You can migrate the VM (with hypervisor live migration) or drain the K8s node independently, half the server at a time.</li>
+        <li><strong>Easier upgrade testing.</strong> Upgrade one VM's K8s version, see it behave, then roll the rest. Half-and-half rollouts are possible.</li>
+        <li><strong>Snapshots are tractable.</strong> A 240 GB VM snapshot is half the size and time of the 480 GB one.</li>
+      </ul>
+
+      <h3>Cons</h3>
+      <ul>
+        <li><strong>Tensor parallelism across the 2 A40s in a server now crosses VM/network boundaries.</strong> If you really want to put 2 GPUs on one job for a 70B-quantized LLM, you'd have to use <em>cluster</em> distribution (NCCL over TCP/IP) — slower than same-host PCIe.</li>
+        <li><strong>More OS to manage.</strong> 6 guest OSes to patch, 6 kubelets, 6 sets of certificates, 6 NVIDIA driver containers.</li>
+        <li><strong>More virtualization overhead</strong> — though small with modern KVM (~1–3 % CPU, a bit of RAM for the second guest, more bridge churn on the host).</li>
+        <li><strong>Network complexity.</strong> Two VMs share one NIC bond. Tag VLANs, set up <code>macvtap</code> or SR-IOV VFs, otherwise you'll have bridge contention.</li>
+        <li><strong>"6 nodes" is not "6 servers".</strong> Lose a physical server, you lose <em>two</em> K8s nodes simultaneously. People misread the quorum math here — see <a href="#quorum">§ Quorum</a>.</li>
+        <li><strong>Smaller per-node memory.</strong> If a single KubeVirt VM workload needs &gt; 240 GB RAM, it won't fit anywhere in this layout.</li>
+      </ul>
+
+      <h2 id="side-by-side">Side-by-side comparison</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Concern</th>
+              <th>1 VM / server (3 K8s nodes)</th>
+              <th>2 VMs / server (6 K8s nodes)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>K8s node count</td><td>3</td><td>6</td></tr>
+            <tr><td>Physical failure domains</td><td>3</td><td>3 <em>(unchanged — servers are the real fault unit)</em></td></tr>
+            <tr><td>Per-node GPU</td><td>2 × A40</td><td>1 × A40</td></tr>
+            <tr><td>Per-node RAM (rough)</td><td>~480 GB</td><td>~240 GB</td></tr>
+            <tr><td>Per-node vCPU (rough)</td><td>~60</td><td>~30</td></tr>
+            <tr><td>Tensor-parallel on 2 GPUs (same host)</td><td><span class="pill green">Same VM, PCIe</span></td><td><span class="pill warn">Cross-VM, network</span></td></tr>
+            <tr><td>NUMA alignment</td><td>Requires Topology Manager</td><td>Built-in (1 socket per VM)</td></tr>
+            <tr><td>Workload isolation (cp vs. GPU)</td><td>Same VM</td><td>Easy: taint half the VMs</td></tr>
+            <tr><td>Topology spread (max replicas)</td><td>3</td><td>6 <em>(but only 3 hosts!)</em></td></tr>
+            <tr><td>etcd quorum tolerance</td><td>1 of 3 (33 % loss)</td><td>1 of 3 voting members on 3 hosts</td></tr>
+            <tr><td>OS instances to manage</td><td>3</td><td>6</td></tr>
+            <tr><td>Virtualization overhead</td><td>Minimal</td><td>Low (~1–3 % CPU + extra RAM/guest)</td></tr>
+            <tr><td>Snapshot/clone cost</td><td>High (~480 GB)</td><td>Moderate (~240 GB)</td></tr>
+            <tr><td>Largest KubeVirt VM workload</td><td>Can use ~440 GB / 60 vCPU / 2 GPU</td><td>Can use ~220 GB / 28 vCPU / 1 GPU</td></tr>
+            <tr><td>Live-migration granularity</td><td>Whole-node</td><td>Half-node</td></tr>
+            <tr><td>Driver / OS upgrade blast radius</td><td>One change → 2 GPUs offline</td><td>One change → 1 GPU offline</td></tr>
+            <tr><td>Setup complexity</td><td>Lower</td><td>Higher (NUMA pinning, SR-IOV, bridges)</td></tr>
+            <tr><td>"Feels" like</td><td>Big iron with snapshots</td><td>Mini-cluster on a server</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="gpu">GPU passthrough &amp; NUMA implications</h2>
+      <p>This is where the decision really lands. Each A40 sits on a specific PCIe root complex which is bound to one CPU socket. To pass through a GPU cleanly:</p>
+      <pre><code>$ lspci -tv | grep -E "NVIDIA|Root"
++-[0000:80]-+-... GA102GL [A40]   <span class="cmt"># socket 1</span>
++-[0000:00]-+-... GA102GL [A40]   <span class="cmt"># socket 0</span>
+
+$ lscpu | grep -i "NUMA"
+NUMA node0 CPU(s):  0-31,64-95
+NUMA node1 CPU(s):  32-63,96-127</code></pre>
+
+      <h3>Config A (1 VM): cross-socket VMs</h3>
+      <p>One VM owns both A40s, but they're on <em>different</em> NUMA nodes. The VM's vCPUs span both sockets. CUDA workloads inside the VM that talk to GPU-1 from a vCPU pinned to socket 0 pay UPI/QPI traversal cost. Manageable with K8s Topology Manager — but it's a thing you have to think about.</p>
+
+      <h3>Config B (2 VMs): one socket each</h3>
+      <p>VM "a" gets cores 0-31,64-95 + GPU on socket 0. VM "b" gets cores 32-63,96-127 + GPU on socket 1. Within each VM, every CPU↔GPU access is local. <strong>NUMA-clean by construction</strong>. This is the elegant configuration for AI workloads.</p>
+
+      <pre><code><span class="cmt"># Example libvirt XML pinning for VM "a" — socket 0 only</span>
+<span class="key">&lt;vcpu</span> placement=<span class="str">"static"</span><span class="key">&gt;</span>32<span class="key">&lt;/vcpu&gt;</span>
+<span class="key">&lt;cputune&gt;</span>
+  <span class="key">&lt;vcpupin</span> vcpu=<span class="str">"0"</span> cpuset=<span class="str">"0"</span><span class="key">/&gt;</span>
+  <span class="key">&lt;vcpupin</span> vcpu=<span class="str">"1"</span> cpuset=<span class="str">"1"</span><span class="key">/&gt;</span>
+  <span class="cmt">&lt;!-- ... through vCPU 31 → host CPU 31 --&gt;</span>
+<span class="key">&lt;/cputune&gt;</span>
+<span class="key">&lt;numatune&gt;</span>
+  <span class="key">&lt;memory</span> mode=<span class="str">"strict"</span> nodeset=<span class="str">"0"</span><span class="key">/&gt;</span>
+<span class="key">&lt;/numatune&gt;</span>
+<span class="key">&lt;hostdev</span> mode=<span class="str">"subsystem"</span> type=<span class="str">"pci"</span><span class="key">&gt;</span>
+  <span class="key">&lt;source&gt;&lt;address</span> domain=<span class="str">"0x0000"</span> bus=<span class="str">"0x31"</span> slot=<span class="str">"0x00"</span> function=<span class="str">"0x0"</span><span class="key">/&gt;&lt;/source&gt;</span>
+<span class="key">&lt;/hostdev&gt;</span></code></pre>
+
+      <div class="callout tip">
+        <div class="label">If most workloads use 1 GPU, prefer Config B</div>
+        <p>Most lab AI workloads fit on one A40 (7B–13B LLMs, Stable Diffusion, computer vision, fine-tuning with LoRA). Config B gives them clean NUMA "for free". Only the rare 2-GPU job pays a small penalty.</p>
+      </div>
+
+      <h2 id="quorum">Quorum &amp; failure-domain math</h2>
+      <p>The most-cited reason to pick "more nodes" is HA — but with 3 servers, more K8s nodes do <em>not</em> give you more fault tolerance. The fault unit is still the <em>physical server</em>.</p>
+
+      <h3>Config A — etcd on 3 nodes / 3 servers</h3>
+      <ul>
+        <li>Quorum: 2 of 3. Lose 1 server → 2 etcd members survive → cluster keeps working. ✓</li>
+        <li>Lose 2 servers → 1 etcd, no quorum → API server stops accepting writes. Catastrophic but expected.</li>
+      </ul>
+
+      <h3>Config B — etcd on 3 nodes / 3 servers</h3>
+      <p><strong>Don't run etcd on all 6 K8s nodes.</strong> If you do, you have 6 voting members but only 3 physical fault domains:</p>
+      <ul>
+        <li>6 voting etcd members → quorum is 4.</li>
+        <li>Lose 1 physical server → lose 2 etcd members → 4 survive → still quorum. ✓</li>
+        <li>Lose any 2 servers → lose 4 etcd members → 2 survive → no quorum. ✗ <em>Worse</em> than Config A in the 2-server-loss scenario, because you've correlated failures.</li>
+      </ul>
+      <p>The right pattern in Config B: <strong>etcd runs on 3 K8s nodes only — one per physical server</strong> (the "a" VMs). The other 3 nodes are worker-only. This gives Config B the same quorum properties as Config A while keeping the workload benefits of more nodes.</p>
+
+      <pre><code><span class="cmt"># Label control-plane VMs (one per host), then init only them as cp</span>
+$ kubectl label node node-01a node-02a node-03a node-role.kubernetes.io/control-plane=
+$ kubectl label node node-01b node-02b node-03b node-role.kubernetes.io/gpu-worker=
+$ kubectl taint node node-01b node-02b node-03b workload=gpu:NoSchedule</code></pre>
+
+      <h3>Same logic for Ceph mons and any Raft-based component</h3>
+      <p>Ceph mons should also be one-per-server (3 mons). If Rook places mons one-per-K8s-node by default, you'll end up with 3 mons either way — but verify it didn't drop two onto the same server.</p>
+
+      <h2 id="overhead">Overhead: CPU, RAM, network, ops</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Resource</th><th>Config A (1 VM)</th><th>Config B (2 VMs)</th></tr></thead>
+          <tbody>
+            <tr><td>Host CPU lost to hypervisor</td><td>~1 % (mostly idle KVM)</td><td>~1–3 % (more bridge / vhost work)</td></tr>
+            <tr><td>Host RAM reserved for hypervisor</td><td>~4 GB</td><td>~4 GB (essentially the same)</td></tr>
+            <tr><td>Guest OS RAM (kernel, kubelet, GPU Operator)</td><td>~6 GB × 1 = 6 GB</td><td>~6 GB × 2 = 12 GB</td></tr>
+            <tr><td>Networking</td><td>1 bridge or direct passthrough</td><td>1 bridge with 2 ports, or 2 SR-IOV VFs</td></tr>
+            <tr><td>Patching cadence</td><td>3 guests + 3 hosts = 6</td><td>6 guests + 3 hosts = 9</td></tr>
+            <tr><td>K8s certs / kubelet / NVIDIA-driver pods</td><td>×3</td><td>×6</td></tr>
+            <tr><td>Monitoring agents (node-exporter, DCGM)</td><td>×3</td><td>×6</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>None of the overheads are large in isolation; the real cost is in <strong>operator attention</strong> — twice as many node objects on the dashboard, twice as many places to look when something breaks.</p>
+
+      <h2 id="maintenance">Upgrades &amp; maintenance</h2>
+      <h3>Rolling a kernel / NVIDIA driver / containerd upgrade</h3>
+      <p>This is where Config B shines:</p>
+      <ol>
+        <li>Cordon + drain <code>node-01b</code> (the worker-only half of server 01).</li>
+        <li>Reboot just that VM with the new kernel / driver. The rest of the cluster — including <code>node-01a</code> on the <em>same</em> physical host — keeps running.</li>
+        <li>Verify GPU workloads recover, uncordon.</li>
+        <li>Repeat for <code>node-01a</code>, then move to server 02.</li>
+      </ol>
+      <p>In Config A, step 2 means rebooting the whole server's K8s node. You lose 2 A40s of capacity (33 % of the cluster) during the maintenance window instead of 1 (16 %).</p>
+
+      <h3>Hypervisor upgrades</h3>
+      <p>Both configurations still require rebooting the physical host eventually. Live-migrating the K8s-node VMs to another physical host needs <em>shared storage for the VM root disk</em> — usually impractical when each VM is sized to half a server. So in practice, "patch the hypervisor" still means draining the host's VMs into K8s instead.</p>
+
+      <h2 id="hybrid">Hybrid &amp; "splitting differently"</h2>
+      <p>You aren't limited to a binary choice:</p>
+      <div class="feature-grid">
+        <div class="feature">
+          <div class="icon">▮</div>
+          <h3>Bare-metal K8s (no hypervisor)</h3>
+          <p>Install K8s directly on each DL380, run KubeVirt inside K8s for any VMs you need. Simplest, fastest, no double virtualization tax. Recommended unless you specifically need hypervisor snapshots.</p>
+        </div>
+        <div class="feature">
+          <div class="icon">▥</div>
+          <h3>Asymmetric 1+1+2</h3>
+          <p>1 VM on servers 01 &amp; 02 (your "big iron"), 2 VMs on server 03 (your "many small nodes" experimenter). Production parts run on 01/02; chaos testing on 03.</p>
+        </div>
+        <div class="feature">
+          <div class="icon">▢</div>
+          <h3>Dedicated control-plane VMs</h3>
+          <p>Tiny 4-vCPU / 8-GB VMs for cp on each host, plus 1 big worker VM on each host. Total: 6 K8s nodes but with strict role separation, control plane untouched by workload pressure.</p>
+        </div>
+        <div class="feature">
+          <div class="icon">▤</div>
+          <h3>3 K8s nodes + vGPU</h3>
+          <p>Stay at 3 K8s nodes (Config A) but use NVIDIA vGPU to carve each A40 into slices. Get fine-grained sharing without VM-level fragmentation. Requires the vGPU license.</p>
+        </div>
+      </div>
+
+      <h2 id="recommendation">Recommendation for your lab</h2>
+      <p>For three DL380 Gen10 Plus + 2× A40 each, intended as a <strong>test/dev cluster</strong> running ML + KubeVirt workloads:</p>
+      <ol>
+        <li>
+          <strong>If you don't have a strong reason to run a hypervisor underneath K8s</strong> — skip it. Install Kubernetes directly on the metal. Use KubeVirt inside K8s for any VM workloads. You get full performance, full hardware visibility, and one less layer to debug. Almost every lab in this size class should start here.
+        </li>
+        <li>
+          <strong>If you want hypervisor flexibility</strong> (snapshots, clones, kernel rollback, side-by-side non-K8s VMs), go with <strong>Config B: 2 VMs per server, one per NUMA socket, one A40 each</strong>. Run etcd on only the "a" VMs (one per host). Reasons:
+          <ul>
+            <li>NUMA-clean by construction.</li>
+            <li>Better topology spread for replicated services.</li>
+            <li>Half-host maintenance — patch one VM without affecting its sibling.</li>
+            <li>Most lab AI workloads use 1 GPU; the rare 2-GPU case can use cross-VM NCCL.</li>
+          </ul>
+        </li>
+        <li>
+          <strong>Pick Config A (1 VM / server) only if</strong> you specifically need 2-A40 same-host tensor parallelism for big LLM training, or your workloads genuinely need &gt; 240 GB RAM in a single KubeVirt VM. Otherwise its main benefit (size) is offset by its biggest drawback (coarse blast radius).
+        </li>
+      </ol>
+
+      <div class="callout tip">
+        <div class="label">The TL;DR</div>
+        <p><strong>Bare-metal K8s &gt; Config B &gt; Config A</strong> for a 3 × DL380 + 2 × A40 lab. The hypervisor layer earns its keep only if you genuinely use snapshots and clones; if you do, slice each box into two NUMA-aligned VMs and pin etcd to one VM per physical host.</p>
+      </div>
+
+      <div class="page-nav">
+        <a href="ha.html">
+          <span class="dir">← Previous</span>
+          <span class="title">3 · High Availability</span>
+        </a>
+        <a class="next" href="gpu-usage.html">
+          <span class="dir">Next →</span>
+          <span class="title">5 · Using GPU Resources</span>
+        </a>
+      </div>
+
+      <footer class="foot">A40 K8s Lab Documentation · Node Density.</footer>
+
+    </div>
+  </main>
+</div>
+<script src="assets/tours.js"></script>
+<script src="assets/script.js"></script>
+</body>
+</html>

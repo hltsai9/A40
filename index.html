@@ -29,11 +29,12 @@
       <a href="a40.html"><span class="num">1</span>The A40 GPU</a>
       <a href="architecture.html"><span class="num">2</span>Cluster Architecture</a>
       <a href="ha.html"><span class="num">3</span>High Availability</a>
+      <a href="vm-density.html"><span class="num">4</span>Node Density (1 vs 2 VMs)</a>
     </nav>
 
     <div class="nav-group-label">GPU on Kubernetes</div>
     <nav class="nav">
-      <a href="gpu-usage.html"><span class="num">4</span>Using GPU Resources</a>
+      <a href="gpu-usage.html"><span class="num">5</span>Using GPU Resources</a>
     </nav>
   </aside>
 
@@ -53,7 +54,7 @@
         <a class="cta ghost" href="gpu-usage.html">Jump to GPU usage</a>
       </section>
 
-      <h2>Your hardware at a glance</h2>
+      <h2 id="hardware-glance">Your hardware at a glance</h2>
       <div class="card-grid">
         <div class="card">
           <div class="label">Compute Nodes</div>
@@ -77,7 +78,7 @@
         </div>
       </div>
 
-      <h2>What this site covers</h2>
+      <h2 id="what-this-covers">What this site covers</h2>
       <div class="feature-grid">
         <a class="feature" href="a40.html" style="color:inherit">
           <div class="icon">◆</div>
@@ -94,14 +95,19 @@
           <h3>3 · High Availability</h3>
           <p>etcd quorum on 3 nodes, kube-apiserver VIP with kube-vip, PDBs, live migration, and how to actually survive a node loss.</p>
         </a>
+        <a class="feature" href="vm-density.html" style="color:inherit">
+          <div class="icon">▥</div>
+          <h3>4 · Node Density</h3>
+          <p>1 VM vs. 2 VMs per bare metal: blast radius, NUMA, quorum math, GPU passthrough trade-offs, and a clear recommendation.</p>
+        </a>
         <a class="feature" href="gpu-usage.html" style="color:inherit">
           <div class="icon">▲</div>
-          <h3>4 · Using GPU Resources</h3>
+          <h3>5 · Using GPU Resources</h3>
           <p>NVIDIA GPU Operator, device plugin, time-slicing, MPS, vGPU vs. PCI passthrough for KubeVirt, and full working manifests.</p>
         </a>
       </div>
 
-      <h2>The 30-second build plan</h2>
+      <h2 id="build-plan">The 30-second build plan</h2>
       <div class="diagram">┌─────────────────────────────────────────────────────────────────────┐
 │                        A40 K8s Lab — Topology                       │
 ├─────────────────────────────────────────────────────────────────────┤
@@ -119,11 +125,12 @@
 │   GPU     : NVIDIA GPU Operator      |   VMs : KubeVirt + CDI       │
 └─────────────────────────────────────────────────────────────────────┘</div>
 
-      <h2>Suggested reading order</h2>
+      <h2 id="reading-order">Suggested reading order</h2>
       <ol>
         <li><a href="a40.html">The A40 GPU</a> — understand what you actually have.</li>
         <li><a href="architecture.html">Cluster Architecture</a> — lay the foundation.</li>
         <li><a href="ha.html">High Availability</a> — make it survive.</li>
+        <li><a href="vm-density.html">Node Density</a> — 1 VM or 2 VMs per server?</li>
         <li><a href="gpu-usage.html">Using GPU Resources</a> — the main event.</li>
       </ol>
 
@@ -147,5 +154,7 @@
     </div>
   </main>
 </div>
+<script src="assets/tours.js"></script>
+<script src="assets/script.js"></script>
 </body>
 </html>

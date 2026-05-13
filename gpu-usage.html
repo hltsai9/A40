@@ -1,0 +1,664 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Using GPU Resources · A40 K8s Lab</title>
+<link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+<div class="layout">
+
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">A40</div>
+      <div>
+        <div class="title">A40 K8s Lab</div>
+        <div class="subtitle">3× DL380 · KubeVirt</div>
+      </div>
+    </div>
+
+    <div class="nav-group-label">Getting Started</div>
+    <nav class="nav">
+      <a href="index.html"><span class="num">0</span>Overview</a>
+    </nav>
+
+    <div class="nav-group-label">Foundation</div>
+    <nav class="nav">
+      <a href="a40.html"><span class="num">1</span>The A40 GPU</a>
+      <a href="architecture.html"><span class="num">2</span>Cluster Architecture</a>
+      <a href="ha.html"><span class="num">3</span>High Availability</a>
+    </nav>
+
+    <div class="nav-group-label">GPU on Kubernetes</div>
+    <nav class="nav">
+      <a href="gpu-usage.html" class="active"><span class="num">4</span>Using GPU Resources</a>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <div class="content">
+
+      <div class="page-head">
+        <div class="eyebrow">Chapter 4 · GPU on Kubernetes</div>
+        <h1>Using GPU Resources</h1>
+        <p class="lead">
+          This is the main event. Below: how the NVIDIA GPU stack plugs into
+          Kubernetes, four ways to share a single A40 across many workloads, how
+          to hand an entire GPU (or a slice of one) to a KubeVirt VM, plus the
+          observability and quota story so a runaway notebook doesn't eat the
+          cluster.
+        </p>
+      </div>
+
+      <div class="toc">
+        <div class="label">On this page</div>
+        <ul>
+          <li><a href="#stack">The NVIDIA / Kubernetes stack</a></li>
+          <li><a href="#operator">Installing the NVIDIA GPU Operator</a></li>
+          <li><a href="#firstpod">Your first GPU pod</a></li>
+          <li><a href="#sharing">Four ways to share an A40</a></li>
+          <li><a href="#timeslice">Sharing 1: Time-slicing</a></li>
+          <li><a href="#mps">Sharing 2: MPS</a></li>
+          <li><a href="#vgpu">Sharing 3: vGPU (mediated devices)</a></li>
+          <li><a href="#exclusive">Sharing 4: Exclusive</a></li>
+          <li><a href="#kubevirt-gpu">GPUs in KubeVirt VMs</a></li>
+          <li><a href="#scheduling">Scheduling, affinity, and quotas</a></li>
+          <li><a href="#observability">Observability: DCGM &amp; Grafana</a></li>
+          <li><a href="#workloads">End-to-end workloads</a></li>
+          <li><a href="#troubleshooting">Troubleshooting</a></li>
+        </ul>
+      </div>
+
+      <h2 id="stack">The NVIDIA / Kubernetes stack</h2>
+      <p>Five components turn a bare GPU into a Kubernetes resource:</p>
+      <div class="diagram">  ┌──────────────────────────────────────────────────────────────────┐
+  │                       Workload Pod (CUDA)                        │
+  │            requests:  nvidia.com/gpu: 1                          │
+  └────────────────────────────┬─────────────────────────────────────┘
+                               │
+  ┌────────────────────────────┴─────────────────────────────────────┐
+  │  NVIDIA Device Plugin   (advertises nvidia.com/gpu to kubelet)   │
+  ├──────────────────────────────────────────────────────────────────┤
+  │  NVIDIA Container Toolkit  (injects libs + /dev/nvidia* into     │
+  │                             container at runtime)                │
+  ├──────────────────────────────────────────────────────────────────┤
+  │  containerd  /  CRI-O                                            │
+  ├──────────────────────────────────────────────────────────────────┤
+  │  NVIDIA Driver  (kernel module — installed on host or via        │
+  │                  GPU Operator's driver DaemonSet container)      │
+  ├──────────────────────────────────────────────────────────────────┤
+  │  Hardware — A40 on PCIe Gen4 x16                                 │
+  └──────────────────────────────────────────────────────────────────┘
+       (DCGM + dcgm-exporter sit alongside, surfacing metrics)</div>
+      <p>The good news: you don't install these one-by-one. The <strong>NVIDIA GPU Operator</strong> bundles all of them — driver, container toolkit, device plugin, DCGM, node feature discovery, GPU feature discovery, MIG manager — into one Helm chart.</p>
+
+      <h2 id="operator">Installing the NVIDIA GPU Operator</h2>
+      <p>One-time, on the cluster:</p>
+<pre><code><span class="cmt"># Add the Helm repo</span>
+$ helm repo add nvidia https://helm.ngc.nvidia.com/nvidia
+$ helm repo update
+
+<span class="cmt"># Install. We let the Operator manage the driver itself — no host install needed.</span>
+$ kubectl create namespace gpu-operator
+
+$ helm install --wait gpu-operator \
+    -n gpu-operator nvidia/gpu-operator \
+    --version v24.6.1 \
+    --set driver.enabled=true \
+    --set driver.version=550.90.07 \
+    --set toolkit.enabled=true \
+    --set devicePlugin.enabled=true \
+    --set dcgmExporter.enabled=true \
+    --set nodeStatusExporter.enabled=true \
+    --set migManager.enabled=false      <span class="cmt"># A40 doesn't support MIG anyway</span>
+</code></pre>
+      <p>After a few minutes, every node should advertise its GPUs:</p>
+<pre><code>$ kubectl get nodes -o json | jq -r \
+    '.items[] | "\(.metadata.name)\t\(.status.allocatable["nvidia.com/gpu"])"'
+node-01    2
+node-02    2
+node-03    2
+
+$ kubectl get pods -n gpu-operator
+NAME                                              READY   STATUS    RESTARTS
+gpu-operator-69df7bf67-jzh9q                      1/1     Running   0
+nvidia-container-toolkit-daemonset-2k4lt          1/1     Running   0
+nvidia-device-plugin-daemonset-x9p4w              1/1     Running   0
+nvidia-driver-daemonset-xqf2z                     1/1     Running   0
+nvidia-dcgm-exporter-7v6lc                        1/1     Running   0
+gpu-feature-discovery-fkz5x                       1/1     Running   0
+...
+</code></pre>
+      <div class="callout warn">
+        <div class="label">Driver-on-host or driver-in-container?</div>
+        <p>The Operator can install the driver as a privileged container (recommended for clean labs — upgrades become a DaemonSet rollout) <strong>or</strong> trust a driver you installed on the host (<code>driver.enabled=false</code>). Pick <em>one</em>; never both. If you also intend to do <strong>vGPU</strong> for KubeVirt, you must install the <em>vGPU host driver</em> on the host — see <a href="#vgpu">§ vGPU</a>.</p>
+      </div>
+
+      <h2 id="firstpod">Your first GPU pod</h2>
+      <p>The contract is simple: request <code>nvidia.com/gpu: N</code> in the pod's resource limits.</p>
+<pre><code><span class="key">apiVersion</span>: v1
+<span class="key">kind</span>: Pod
+<span class="key">metadata</span>: { <span class="key">name</span>: cuda-vector-add }
+<span class="key">spec</span>:
+  <span class="key">restartPolicy</span>: OnFailure
+  <span class="key">containers</span>:
+  - <span class="key">name</span>: cuda
+    <span class="key">image</span>: nvcr.io/nvidia/k8s/cuda-sample:vectoradd-cuda12.5.0
+    <span class="key">resources</span>:
+      <span class="key">limits</span>:
+        <span class="key">nvidia.com/gpu</span>: <span class="num">1</span>
+</code></pre>
+<pre><code>$ kubectl apply -f vector-add.yaml
+$ kubectl logs cuda-vector-add
+[Vector addition of 50000 elements]
+Copy input data from the host memory to the CUDA device
+CUDA kernel launch with 196 blocks of 256 threads
+Test PASSED
+Done</code></pre>
+      <p>For a full sanity check, run <code>nvidia-smi</code> inside a pod with a GPU attached:</p>
+<pre><code>$ kubectl run smi --rm -it --restart=Never \
+    --image=nvcr.io/nvidia/cuda:12.5.0-base-ubuntu22.04 \
+    --overrides='{"spec":{"containers":[{"name":"smi","image":"nvcr.io/nvidia/cuda:12.5.0-base-ubuntu22.04","command":["nvidia-smi"],"resources":{"limits":{"nvidia.com/gpu":1}}}]}}'
++-----------------------------------------------------------------------------+
+| NVIDIA-SMI 550.90.07    Driver Version: 550.90.07    CUDA Version: 12.5     |
+| GPU  Name                 Persistence-M | Bus-Id     Disp.A | Volatile MEM  |
+|   0  NVIDIA A40           On            | 00000000:31:00.0 Off | 0           |
++-----------------------------------------------------------------------------+</code></pre>
+
+      <h2 id="sharing">Four ways to share an A40</h2>
+      <p>You have <strong>six A40s</strong> across the cluster. That sounds like a lot, but a single Jupyter notebook can monopolize one. Pick a sharing strategy per use case:</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Mode</th><th>How many "GPUs" each A40 looks like</th><th>Isolation</th><th>Best for</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Exclusive</strong></td><td>1</td><td>Hard</td><td>Big training jobs</td></tr>
+            <tr><td><strong>Time-slicing</strong></td><td>2 – 16+ (configurable)</td><td>None — cooperative</td><td>Dev notebooks, light inference</td></tr>
+            <tr><td><strong>MPS</strong></td><td>Up to 48 client procs per GPU</td><td>Soft — shared CUDA context</td><td>Many small inference pods from one tenant</td></tr>
+            <tr><td><strong>vGPU</strong></td><td>1 – 32 (license-defined profile)</td><td>Hard — HW partitioning</td><td>VMs, multi-tenant VDI</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="timeslice">Sharing 1 — Time-slicing</h2>
+      <p>The simplest "share a GPU" mode: the device plugin advertises one A40 as <em>N</em> logical GPUs. CUDA contexts are time-multiplexed in hardware (the Ampere scheduler interleaves them). <strong>No license, no host changes — flip a ConfigMap.</strong></p>
+<pre><code><span class="cmt"># ConfigMap — declare time-slicing replicas</span>
+<span class="key">apiVersion</span>: v1
+<span class="key">kind</span>: ConfigMap
+<span class="key">metadata</span>:
+  <span class="key">name</span>: time-slicing-config
+  <span class="key">namespace</span>: gpu-operator
+<span class="key">data</span>:
+  any: |-
+    version: v1
+    sharing:
+      timeSlicing:
+        renameByDefault: false
+        failRequestsGreaterThanOne: true
+        resources:
+          - name: nvidia.com/gpu
+            replicas: 4               <span class="cmt"># 1 A40 → 4 logical GPUs</span></code></pre>
+<pre><code><span class="cmt"># Point the ClusterPolicy at the ConfigMap</span>
+$ kubectl patch clusterpolicy/cluster-policy -n gpu-operator --type merge -p '{
+  "spec": {
+    "devicePlugin": {
+      "config": {
+        "name": "time-slicing-config",
+        "default": "any"
+      }
+    }
+  }
+}'
+
+<span class="cmt"># Each node now advertises 2× A40 × 4 = 8 nvidia.com/gpu</span>
+$ kubectl describe node node-01 | grep nvidia.com/gpu
+  nvidia.com/gpu:    8</code></pre>
+      <p>Eight time-slicing replicas per node × 3 nodes = <strong>24 logical GPUs</strong> for the whole cluster, all backed by 6 physical A40s. Each pod still requests <code>nvidia.com/gpu: 1</code> as before — it just gets a time-share.</p>
+      <div class="callout warn">
+        <div class="label">No memory isolation</div>
+        <p>Time-sliced pods all see the full 48 GB and <em>compete for it</em>. If pod A allocates 40 GB and pod B tries to allocate 16 GB, pod B gets an OOM. Use time-slicing for workloads whose memory footprint you trust (small inference, dev work). For untrusted multi-tenancy, use vGPU instead.</p>
+      </div>
+
+      <h3>Per-node time-slicing (mixed cluster)</h3>
+      <p>You can label some nodes to use time-slicing and leave others at exclusive — useful for a "dev pool" vs. "training pool" split:</p>
+<pre><code>$ kubectl label node node-03 nvidia.com/device-plugin.config=any
+<span class="cmt"># Node-03's 2× A40 now appear as 8 GPUs; node-01 and node-02 stay at 2 each.</span></code></pre>
+
+      <h2 id="mps">Sharing 2 — MPS (Multi-Process Service)</h2>
+      <p>MPS lets multiple processes share a single CUDA context, reducing kernel-launch overhead and improving small-batch throughput compared to time-slicing. Same A40 visibility, different multiplexing.</p>
+<pre><code><span class="cmt"># Same ConfigMap shape, just declare MPS instead of time-slicing</span>
+<span class="key">apiVersion</span>: v1
+<span class="key">kind</span>: ConfigMap
+<span class="key">metadata</span>: { <span class="key">name</span>: mps-config, <span class="key">namespace</span>: gpu-operator }
+<span class="key">data</span>:
+  any: |-
+    version: v1
+    sharing:
+      mps:
+        renameByDefault: false
+        resources:
+          - name: nvidia.com/gpu
+            replicas: 8</code></pre>
+      <p><strong>When to prefer MPS over time-slicing:</strong></p>
+      <ul>
+        <li>Many small inference requests from one trusted tenant (e.g. an internal model-serving pool).</li>
+        <li>You want lower context-switch overhead than time-slicing's preemptive scheduling.</li>
+      </ul>
+      <p><strong>When not to:</strong></p>
+      <ul>
+        <li>Untrusted tenants — MPS shares one CUDA context, so a misbehaving process can corrupt everyone.</li>
+        <li>You need hard memory isolation — use vGPU.</li>
+      </ul>
+
+      <h2 id="vgpu">Sharing 3 — vGPU (mediated devices)</h2>
+      <p>vGPU is NVIDIA's hardware-partitioning technology. The host kernel driver exposes the A40 as multiple <strong>mdev</strong> (mediated device) instances, each with a strict slice of memory and compute. Each instance can be handed to a container <em>or</em> a KubeVirt VM.</p>
+      <div class="callout warn">
+        <div class="label">vGPU requires a license</div>
+        <p>You must purchase NVIDIA AI Enterprise (or RTX Virtual Workstation, depending on use case) and run an <strong>NVIDIA License Server</strong>. The vGPU host driver checks out a license per VM/container. Without a license the vGPU still works but throttles after a grace period.</p>
+      </div>
+
+      <h3>A40 vGPU profile cheat sheet</h3>
+      <p>Each A40 (48 GB) can be split using any one of these profiles (you can't mix profiles on the same physical GPU):</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Profile</th><th>Frame buffer</th><th>Max instances / A40</th><th>Intended use</th></tr></thead>
+          <tbody>
+            <tr><td>A40-1B</td><td>1 GB</td><td>32</td><td>VDI knowledge workers</td></tr>
+            <tr><td>A40-2B</td><td>2 GB</td><td>24</td><td>VDI power users</td></tr>
+            <tr><td>A40-4Q</td><td>4 GB</td><td>12</td><td>CAD workstations</td></tr>
+            <tr><td>A40-8Q</td><td>8 GB</td><td>6</td><td>Light ML dev VMs</td></tr>
+            <tr><td>A40-12Q</td><td>12 GB</td><td>4</td><td>Mid ML / inference VMs</td></tr>
+            <tr><td>A40-16Q</td><td>16 GB</td><td>3</td><td>Stable Diffusion / 7B LLM inference</td></tr>
+            <tr><td>A40-24Q</td><td>24 GB</td><td>2</td><td>13B LLM inference, fine-tuning</td></tr>
+            <tr><td>A40-48Q</td><td>48 GB</td><td>1</td><td>Full GPU as a vGPU (mostly for migration)</td></tr>
+            <tr><td>A40-4C / 8C / 16C / 24C / 48C</td><td>same as Q</td><td>same</td><td>Compute-only (no graphics) — denser for AI inference</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Enabling vGPU on the host</h3>
+<pre><code><span class="cmt"># 1. Make sure VT-d / IOMMU is on (kernel cmdline)</span>
+$ cat /proc/cmdline | tr ' ' '\n' | grep -E 'intel_iommu|iommu'
+intel_iommu=on
+iommu=pt
+
+<span class="cmt"># 2. Install the NVIDIA vGPU HOST driver (different package from the data-center driver)</span>
+$ sudo apt install ./nvidia-vgpu-host-550.90.05_amd64.deb
+$ sudo reboot
+
+<span class="cmt"># 3. Confirm mediated devices are exposed</span>
+$ ls /sys/class/mdev_bus/
+0000:31:00.0   0000:32:00.0       <span class="cmt"># your A40 PCIe addresses</span>
+
+$ mdevctl types | head
+0000:31:00.0
+  nvidia-555   <span class="cmt"># A40-1B</span>
+  nvidia-556   <span class="cmt"># A40-2B</span>
+  nvidia-558   <span class="cmt"># A40-4Q</span>
+  nvidia-559   <span class="cmt"># A40-8Q</span>
+  ...
+
+<span class="cmt"># 4. Create one A40-16Q instance on each GPU</span>
+$ sudo mdevctl start -u $(uuidgen) -p 0000:31:00.0 -t nvidia-558 --auto
+$ sudo mdevctl define --auto --uuid <span class="str">"&lt;same UUID&gt;"</span>
+</code></pre>
+
+      <h3>Tell KubeVirt about your mediated devices</h3>
+<pre><code>$ kubectl -n kubevirt patch kubevirt kubevirt --type merge -p '{
+  "spec": {
+    "configuration": {
+      "mediatedDevicesConfiguration": {
+        "mediatedDevicesTypes": ["nvidia-558"],
+        "nodeMediatedDeviceTypes": [
+          { "nodeSelector": { "node-role.kubernetes.io/gpu": "" },
+            "mediatedDevicesTypes": ["nvidia-558"] }
+        ]
+      },
+      "permittedHostDevices": {
+        "mediatedDevices": [
+          { "mdevNameSelector": "GRID A40-16Q",
+            "resourceName": "nvidia.com/A40-16Q" }
+        ]
+      }
+    }
+  }
+}'</code></pre>
+      <p>KubeVirt's <code>virt-handler</code> on each node will auto-create the requested mdev instances and advertise them as the resource <code>nvidia.com/A40-16Q</code> — ready to be requested by VMs (see <a href="#kubevirt-gpu">§ KubeVirt</a>).</p>
+
+      <h2 id="exclusive">Sharing 4 — Exclusive</h2>
+      <p>The default. <code>nvidia.com/gpu: 1</code>, no time-slicing config, gives a pod a whole A40 to itself. Always do this for big training runs — context-switch overhead during a multi-hour job is just waste.</p>
+      <p>To explicitly steer big jobs to exclusive nodes, label them and use a node selector:</p>
+<pre><code>$ kubectl label node node-01 gpu-pool=exclusive
+$ kubectl label node node-02 gpu-pool=training
+$ kubectl label node node-03 gpu-pool=shared    <span class="cmt"># time-sliced or vGPU</span>
+
+<span class="cmt"># In a pod manifest:</span>
+<span class="key">spec</span>:
+  <span class="key">nodeSelector</span>: { gpu-pool: exclusive }
+  <span class="key">containers</span>:
+    - { <span class="key">resources</span>: { <span class="key">limits</span>: { <span class="key">nvidia.com/gpu</span>: <span class="num">1</span> } } }</code></pre>
+
+      <h2 id="kubevirt-gpu">GPUs in KubeVirt VMs</h2>
+      <p>KubeVirt gives you two GPU attachment modes:</p>
+      <h3>Mode A — PCI passthrough (whole-GPU)</h3>
+      <p>The entire A40 is detached from the host kernel (bound to <code>vfio-pci</code>) and given to the VM. The VM owns the device. The host can't use it while the VM runs.</p>
+<pre><code><span class="cmt"># 1. Bind the GPU to vfio-pci at boot — find the PCI ID first</span>
+$ lspci -nn | grep NVIDIA
+31:00.0 3D controller [0302]: NVIDIA Corp. GA102GL [A40] [10de:2235] (rev a1)
+
+<span class="cmt"># 2. /etc/modprobe.d/vfio.conf</span>
+options vfio-pci ids=10de:2235
+
+<span class="cmt"># 3. Update initramfs, reboot, confirm:</span>
+$ lspci -nnk -s 31:00.0
+31:00.0 3D controller: NVIDIA Corp. GA102GL [A40]
+    Kernel driver in use: vfio-pci
+
+<span class="cmt"># 4. Tell KubeVirt to advertise it as a permitted host device</span>
+$ kubectl -n kubevirt patch kubevirt kubevirt --type merge -p '{
+  "spec": {
+    "configuration": {
+      "permittedHostDevices": {
+        "pciHostDevices": [
+          { "pciVendorSelector": "10DE:2235",
+            "resourceName": "nvidia.com/A40_passthrough",
+            "externalResourceProvider": false }
+        ]
+      }
+    }
+  }
+}'</code></pre>
+      <p>And the VirtualMachine spec:</p>
+<pre><code><span class="key">apiVersion</span>: kubevirt.io/v1
+<span class="key">kind</span>: VirtualMachine
+<span class="key">metadata</span>: { <span class="key">name</span>: ml-workstation, <span class="key">namespace</span>: vms }
+<span class="key">spec</span>:
+  <span class="key">runStrategy</span>: Always
+  <span class="key">template</span>:
+    <span class="key">spec</span>:
+      <span class="key">domain</span>:
+        <span class="key">cpu</span>: { <span class="key">cores</span>: <span class="num">16</span>, <span class="key">model</span>: host-passthrough, <span class="key">dedicatedCpuPlacement</span>: <span class="kw">true</span> }
+        <span class="key">memory</span>: { <span class="key">guest</span>: <span class="str">"64Gi"</span>, <span class="key">hugepages</span>: { <span class="key">pageSize</span>: <span class="str">"1Gi"</span> } }
+        <span class="key">devices</span>:
+          <span class="key">gpus</span>:
+            - <span class="key">name</span>: a40-0
+              <span class="key">deviceName</span>: <span class="str">"nvidia.com/A40_passthrough"</span>
+          <span class="key">disks</span>:
+            - { <span class="key">name</span>: rootdisk, <span class="key">disk</span>: { <span class="key">bus</span>: virtio } }
+      <span class="key">volumes</span>:
+        - <span class="key">name</span>: rootdisk
+          <span class="key">dataVolume</span>: { <span class="key">name</span>: ubuntu22-root }</code></pre>
+      <p>Boot the VM and inside it you'll see a real A40 in <code>nvidia-smi</code> — install the normal NVIDIA driver as if it were bare metal.</p>
+
+      <h3>Mode B — vGPU (mediated devices)</h3>
+      <p>The host driver carves the A40 into mdev instances; each VM gets a slice. Same VM spec, just point at the mdev resource:</p>
+<pre><code><span class="key">spec</span>:
+  <span class="key">domain</span>:
+    <span class="key">devices</span>:
+      <span class="key">gpus</span>:
+        - <span class="key">name</span>: vgpu-0
+          <span class="key">deviceName</span>: <span class="str">"nvidia.com/A40-16Q"</span>   <span class="cmt"># the mdev resource from earlier</span></code></pre>
+      <p>Inside the VM, install the NVIDIA <strong>guest</strong> vGPU driver (matched to the host driver version) and point it at your license server. <code>nvidia-smi</code> will show a card called <code>GRID A40-16Q</code> with 16 GB of frame buffer.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th></th><th>PCI passthrough</th><th>vGPU</th></tr></thead>
+          <tbody>
+            <tr><td>License</td><td>None</td><td>NVIDIA AI Enterprise / vWS</td></tr>
+            <tr><td>Granularity</td><td>Whole GPU</td><td>1 / 2 / 4 / 8 / 12 / 16 / 24 GB</td></tr>
+            <tr><td>Memory isolation</td><td>Hard</td><td>Hard</td></tr>
+            <tr><td>Live migration</td><td>No</td><td>Yes (between identical hosts/profiles)</td></tr>
+            <tr><td>Setup complexity</td><td>Low</td><td>Medium (license server)</td></tr>
+            <tr><td>Best for</td><td>Single heavy VM, kernel/driver dev</td><td>Multi-tenant VDI &amp; AI labs</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="scheduling">Scheduling, affinity, and quotas</h2>
+
+      <h3>Topology-aware scheduling</h3>
+      <p>Each A40 sits on a specific NUMA node. For high-throughput training enable the Kubelet Topology Manager so CPU pinning, memory NUMA, and the GPU all land on the same socket:</p>
+<pre><code><span class="cmt"># /var/lib/kubelet/config.yaml</span>
+<span class="key">topologyManagerPolicy</span>: single-numa-node
+<span class="key">cpuManagerPolicy</span>: static
+<span class="key">reservedSystemCPUs</span>: <span class="str">"0,1"</span></code></pre>
+      <p>Pods that want NUMA-aligned resources need <strong>Guaranteed QoS</strong> (CPU + memory requests = limits, integer CPU values) and a GPU request — then the topology manager finds an aligned socket or rejects placement.</p>
+
+      <h3>Anti-affinity for sharded training</h3>
+<pre><code><span class="cmt"># Spread DDP workers, one per node, each takes 1 GPU</span>
+<span class="key">spec</span>:
+  <span class="key">affinity</span>:
+    <span class="key">podAntiAffinity</span>:
+      <span class="key">requiredDuringSchedulingIgnoredDuringExecution</span>:
+      - <span class="key">labelSelector</span>: { <span class="key">matchLabels</span>: { app: ddp-worker } }
+        <span class="key">topologyKey</span>: kubernetes.io/hostname
+  <span class="key">containers</span>:
+  - <span class="key">resources</span>: { <span class="key">limits</span>: { <span class="key">nvidia.com/gpu</span>: <span class="num">1</span> } }</code></pre>
+
+      <h3>Quotas per namespace</h3>
+      <p>So a runaway Jupyter pod can't grab every A40:</p>
+<pre><code><span class="key">apiVersion</span>: v1
+<span class="key">kind</span>: ResourceQuota
+<span class="key">metadata</span>: { <span class="key">name</span>: gpu-quota, <span class="key">namespace</span>: team-vision }
+<span class="key">spec</span>:
+  <span class="key">hard</span>:
+    <span class="key">requests.nvidia.com/gpu</span>: <span class="str">"4"</span>
+    <span class="key">limits.nvidia.com/gpu</span>: <span class="str">"4"</span></code></pre>
+
+      <h3>PriorityClasses — let training preempt dev</h3>
+<pre><code><span class="key">apiVersion</span>: scheduling.k8s.io/v1
+<span class="key">kind</span>: PriorityClass
+<span class="key">metadata</span>: { <span class="key">name</span>: gpu-training }
+<span class="key">value</span>: <span class="num">10000</span>
+<span class="key">preemptionPolicy</span>: PreemptLowerPriority
+---
+<span class="key">apiVersion</span>: scheduling.k8s.io/v1
+<span class="key">kind</span>: PriorityClass
+<span class="key">metadata</span>: { <span class="key">name</span>: gpu-dev }
+<span class="key">value</span>: <span class="num">100</span></code></pre>
+      <p>For real fair-share batch scheduling on top of this, plug in <strong>Kueue</strong> (CNCF) or <strong>Volcano</strong> — both understand <code>nvidia.com/gpu</code> as a first-class resource and add gang scheduling, queues, and quotas.</p>
+
+      <h2 id="observability">Observability: DCGM &amp; Grafana</h2>
+      <p>The GPU Operator already deployed <code>dcgm-exporter</code>. Add a Prometheus <code>ServiceMonitor</code> if you're using the kube-prometheus-stack:</p>
+<pre><code><span class="key">apiVersion</span>: monitoring.coreos.com/v1
+<span class="key">kind</span>: ServiceMonitor
+<span class="key">metadata</span>:
+  <span class="key">name</span>: dcgm-exporter
+  <span class="key">namespace</span>: gpu-operator
+  <span class="key">labels</span>: { release: kube-prometheus-stack }
+<span class="key">spec</span>:
+  <span class="key">selector</span>: { <span class="key">matchLabels</span>: { app: nvidia-dcgm-exporter } }
+  <span class="key">endpoints</span>:
+  - <span class="key">port</span>: gpu-metrics
+    <span class="key">interval</span>: 15s</code></pre>
+      <p>Key metrics worth dashboards / alerts:</p>
+      <ul>
+        <li><code>DCGM_FI_DEV_GPU_UTIL</code> — % SM utilization. If &lt; 30% during training, you're likely IO/CPU-bound.</li>
+        <li><code>DCGM_FI_DEV_MEM_COPY_UTIL</code> — memory controller busy time.</li>
+        <li><code>DCGM_FI_DEV_FB_USED</code> / <code>DCGM_FI_DEV_FB_FREE</code> — frame buffer usage.</li>
+        <li><code>DCGM_FI_DEV_GPU_TEMP</code> — alert &gt; 85 °C.</li>
+        <li><code>DCGM_FI_DEV_POWER_USAGE</code> — alert if a card is pegged at TGP (300 W) for hours without progress.</li>
+        <li><code>DCGM_FI_DEV_XID_ERRORS</code> — non-zero means the driver logged a fatal GPU error. Investigate immediately.</li>
+        <li><code>DCGM_FI_DEV_ECC_DBE_VOL_TOTAL</code> — double-bit ECC errors. <span class="pill warn">RMA the card.</span></li>
+      </ul>
+      <p>Grafana's official dashboard ID <strong>12239</strong> ("NVIDIA DCGM Exporter Dashboard") covers most of this out of the box.</p>
+
+      <h2 id="workloads">End-to-end workloads</h2>
+
+      <h3>Workload A — Distributed PyTorch training on 3 nodes × 2 GPUs</h3>
+<pre><code><span class="key">apiVersion</span>: kubeflow.org/v1
+<span class="key">kind</span>: PyTorchJob
+<span class="key">metadata</span>: { <span class="key">name</span>: bert-finetune, <span class="key">namespace</span>: team-nlp }
+<span class="key">spec</span>:
+  <span class="key">pytorchReplicaSpecs</span>:
+    <span class="key">Worker</span>:
+      <span class="key">replicas</span>: <span class="num">6</span>                       <span class="cmt"># 6 workers = all 6 A40s</span>
+      <span class="key">template</span>:
+        <span class="key">spec</span>:
+          <span class="key">priorityClassName</span>: gpu-training
+          <span class="key">affinity</span>:
+            <span class="key">podAntiAffinity</span>:
+              <span class="key">preferredDuringSchedulingIgnoredDuringExecution</span>:
+              - <span class="key">weight</span>: 100
+                <span class="key">podAffinityTerm</span>:
+                  <span class="key">labelSelector</span>: { <span class="key">matchLabels</span>: { training: bert } }
+                  <span class="key">topologyKey</span>: kubernetes.io/hostname
+          <span class="key">containers</span>:
+          - <span class="key">name</span>: pytorch
+            <span class="key">image</span>: nvcr.io/nvidia/pytorch:24.06-py3
+            <span class="key">command</span>: [<span class="str">"torchrun"</span>, <span class="str">"--nproc_per_node=1"</span>, <span class="str">"finetune.py"</span>]
+            <span class="key">resources</span>:
+              <span class="key">limits</span>:
+                <span class="key">nvidia.com/gpu</span>: <span class="num">1</span>
+                <span class="key">cpu</span>: <span class="str">"8"</span>
+                <span class="key">memory</span>: <span class="str">"64Gi"</span>
+                <span class="key">rdma/hca</span>: <span class="num">0</span>          <span class="cmt"># PCIe Gen4 NIC, not RDMA</span>
+            <span class="key">volumeMounts</span>:
+            - { <span class="key">name</span>: dataset, <span class="key">mountPath</span>: /data }
+            - { <span class="key">name</span>: shm,    <span class="key">mountPath</span>: /dev/shm }
+          <span class="key">volumes</span>:
+          - <span class="key">name</span>: dataset
+            <span class="key">persistentVolumeClaim</span>: { <span class="key">claimName</span>: shared-data }   <span class="cmt"># CephFS RWX</span>
+          - <span class="key">name</span>: shm
+            <span class="key">emptyDir</span>: { <span class="key">medium</span>: Memory, <span class="key">sizeLimit</span>: 16Gi }</code></pre>
+
+      <h3>Workload B — Triton inference, time-sliced</h3>
+<pre><code><span class="key">apiVersion</span>: apps/v1
+<span class="key">kind</span>: Deployment
+<span class="key">metadata</span>: { <span class="key">name</span>: triton-resnet, <span class="key">namespace</span>: serving }
+<span class="key">spec</span>:
+  <span class="key">replicas</span>: <span class="num">6</span>                              <span class="cmt"># 6 pods sharing 3 physical A40s</span>
+  <span class="key">selector</span>: { <span class="key">matchLabels</span>: { app: triton-resnet } }
+  <span class="key">template</span>:
+    <span class="key">metadata</span>: { <span class="key">labels</span>: { app: triton-resnet } }
+    <span class="key">spec</span>:
+      <span class="key">priorityClassName</span>: gpu-dev
+      <span class="key">topologySpreadConstraints</span>:
+      - <span class="key">maxSkew</span>: 1
+        <span class="key">topologyKey</span>: kubernetes.io/hostname
+        <span class="key">whenUnsatisfiable</span>: DoNotSchedule
+        <span class="key">labelSelector</span>: { <span class="key">matchLabels</span>: { app: triton-resnet } }
+      <span class="key">containers</span>:
+      - <span class="key">name</span>: triton
+        <span class="key">image</span>: nvcr.io/nvidia/tritonserver:24.08-py3
+        <span class="key">args</span>: [<span class="str">"tritonserver"</span>, <span class="str">"--model-repository=/models"</span>]
+        <span class="key">resources</span>:
+          <span class="key">limits</span>: { <span class="key">nvidia.com/gpu</span>: <span class="num">1</span> }     <span class="cmt"># time-sliced; not a whole GPU</span>
+        <span class="key">volumeMounts</span>:
+        - { <span class="key">name</span>: models, <span class="key">mountPath</span>: /models }
+      <span class="key">volumes</span>:
+      - <span class="key">name</span>: models
+        <span class="key">persistentVolumeClaim</span>: { <span class="key">claimName</span>: models-rwx }
+---
+<span class="key">apiVersion</span>: v1
+<span class="key">kind</span>: Service
+<span class="key">metadata</span>: { <span class="key">name</span>: triton, <span class="key">namespace</span>: serving }
+<span class="key">spec</span>:
+  <span class="key">type</span>: LoadBalancer
+  <span class="key">selector</span>: { app: triton-resnet }
+  <span class="key">ports</span>:
+  - { <span class="key">name</span>: http,    <span class="key">port</span>: <span class="num">8000</span>, <span class="key">targetPort</span>: <span class="num">8000</span> }
+  - { <span class="key">name</span>: grpc,    <span class="key">port</span>: <span class="num">8001</span>, <span class="key">targetPort</span>: <span class="num">8001</span> }
+  - { <span class="key">name</span>: metrics, <span class="key">port</span>: <span class="num">8002</span>, <span class="key">targetPort</span>: <span class="num">8002</span> }</code></pre>
+
+      <h3>Workload C — A Jupyter notebook on a 16 GB vGPU slice</h3>
+<pre><code><span class="key">apiVersion</span>: kubevirt.io/v1
+<span class="key">kind</span>: VirtualMachine
+<span class="key">metadata</span>: { <span class="key">name</span>: notebook-alice, <span class="key">namespace</span>: vdi }
+<span class="key">spec</span>:
+  <span class="key">runStrategy</span>: Always
+  <span class="key">template</span>:
+    <span class="key">spec</span>:
+      <span class="key">evictionStrategy</span>: LiveMigrate
+      <span class="key">domain</span>:
+        <span class="key">cpu</span>: { <span class="key">cores</span>: <span class="num">8</span>, <span class="key">model</span>: host-passthrough }
+        <span class="key">memory</span>: { <span class="key">guest</span>: <span class="str">"32Gi"</span> }
+        <span class="key">devices</span>:
+          <span class="key">gpus</span>:
+            - <span class="key">name</span>: vgpu
+              <span class="key">deviceName</span>: <span class="str">"nvidia.com/A40-16Q"</span>
+          <span class="key">interfaces</span>:
+            - { <span class="key">name</span>: default, <span class="key">masquerade</span>: {} }
+          <span class="key">disks</span>:
+            - { <span class="key">name</span>: rootdisk, <span class="key">disk</span>: { <span class="key">bus</span>: virtio } }
+      <span class="key">networks</span>: [ { <span class="key">name</span>: default, <span class="key">pod</span>: {} } ]
+      <span class="key">volumes</span>:
+        - <span class="key">name</span>: rootdisk
+          <span class="key">dataVolume</span>: { <span class="key">name</span>: notebook-alice-root }</code></pre>
+
+      <h2 id="troubleshooting">Troubleshooting</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Symptom</th><th>Likely cause</th><th>What to check / try</th></tr></thead>
+          <tbody>
+            <tr>
+              <td>Pod stuck Pending, scheduler says "0/3 nodes available: 3 Insufficient nvidia.com/gpu"</td>
+              <td>Device plugin not running, or no GPUs advertised</td>
+              <td><code>kubectl get pods -n gpu-operator</code>, <code>kubectl describe node | grep nvidia.com/gpu</code></td>
+            </tr>
+            <tr>
+              <td><code>nvidia-smi: command not found</code> inside pod</td>
+              <td>NVIDIA container toolkit not injecting libs</td>
+              <td>Confirm <code>nvidia-container-toolkit-daemonset</code> is Ready on the node; check containerd config for <code>nvidia</code> runtime</td>
+            </tr>
+            <tr>
+              <td><code>CUDA error: out of memory</code> on a time-sliced GPU</td>
+              <td>Two time-sliced pods are competing for memory</td>
+              <td>Reduce <code>replicas</code> in the time-slicing ConfigMap, or move workload to a vGPU slice with a hard memory cap</td>
+            </tr>
+            <tr>
+              <td>Driver DaemonSet CrashLoopBackOff after host kernel update</td>
+              <td>Driver kernel module mismatch</td>
+              <td>Set <code>driver.version</code> to one that matches; or pin kernel version with <code>apt-mark hold</code></td>
+            </tr>
+            <tr>
+              <td><code>XID 79: GPU has fallen off the bus</code></td>
+              <td>Power / PCIe / thermal issue</td>
+              <td>Check <code>nvidia-smi -q -d POWER,TEMPERATURE</code>, reseat EPS connector, verify chassis fans/heatsinks correct for GPU config</td>
+            </tr>
+            <tr>
+              <td>KubeVirt VM with GPU fails to start: <code>vfio: failed to set iommu for container</code></td>
+              <td>IOMMU not enabled in BIOS / kernel</td>
+              <td>Enable VT-d in BIOS, add <code>intel_iommu=on iommu=pt</code> to kernel cmdline</td>
+            </tr>
+            <tr>
+              <td>vGPU VM throttles after ~20 min</td>
+              <td>License server unreachable</td>
+              <td>Inside VM: <code>nvidia-smi -q | grep -i license</code>; check License Server, DNS, and firewall</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout tip">
+        <div class="label">Recap</div>
+        <p>The headline recipe for your lab:</p>
+        <ol>
+          <li>Install the <strong>NVIDIA GPU Operator</strong> — done in one Helm command.</li>
+          <li>Use <strong>exclusive</strong> GPUs for training jobs, <strong>time-slicing</strong> for dev notebooks, <strong>vGPU</strong> for VMs and multi-tenant inference.</li>
+          <li>Hand whole GPUs to <strong>KubeVirt VMs</strong> via PCI passthrough; hand slices via mediated devices.</li>
+          <li>Wire <strong>DCGM → Prometheus → Grafana</strong> on day one — you'll need it.</li>
+          <li>Set <strong>ResourceQuotas</strong> per namespace and <strong>PriorityClasses</strong> so dev work yields to scheduled training.</li>
+        </ol>
+      </div>
+
+      <div class="page-nav">
+        <a href="ha.html">
+          <span class="dir">← Previous</span>
+          <span class="title">3 · High Availability</span>
+        </a>
+        <a class="next" href="index.html">
+          <span class="dir">Back to →</span>
+          <span class="title">0 · Overview</span>
+        </a>
+      </div>
+
+      <footer class="foot">A40 K8s Lab Documentation · Using GPU Resources.</footer>
+
+    </div>
+  </main>
+</div>
+</body>
+</html>

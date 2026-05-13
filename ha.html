@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>High Availability · A40 K8s Lab</title>
+<link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+<div class="layout">
+
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">A40</div>
+      <div>
+        <div class="title">A40 K8s Lab</div>
+        <div class="subtitle">3× DL380 · KubeVirt</div>
+      </div>
+    </div>
+
+    <div class="nav-group-label">Getting Started</div>
+    <nav class="nav">
+      <a href="index.html"><span class="num">0</span>Overview</a>
+    </nav>
+
+    <div class="nav-group-label">Foundation</div>
+    <nav class="nav">
+      <a href="a40.html"><span class="num">1</span>The A40 GPU</a>
+      <a href="architecture.html"><span class="num">2</span>Cluster Architecture</a>
+      <a href="ha.html" class="active"><span class="num">3</span>High Availability</a>
+    </nav>
+
+    <div class="nav-group-label">GPU on Kubernetes</div>
+    <nav class="nav">
+      <a href="gpu-usage.html"><span class="num">4</span>Using GPU Resources</a>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <div class="content">
+
+      <div class="page-head">
+        <div class="eyebrow">Chapter 3 · Foundation</div>
+        <h1>High Availability Strategies</h1>
+        <p class="lead">
+          With three identical nodes you can build a real HA cluster — but
+          "three" is the magic minimum and also the limit. This chapter walks
+          through what survives a node failure, what doesn't, and how to make
+          your lab feel resilient without pretending it's a production fleet.
+        </p>
+      </div>
+
+      <div class="toc">
+        <div class="label">On this page</div>
+        <ul>
+          <li><a href="#why3">Why 3 nodes specifically?</a></li>
+          <li><a href="#cp">Control-plane HA (etcd + kube-apiserver)</a></li>
+          <li><a href="#vip">VIP &amp; load balancing with kube-vip</a></li>
+          <li><a href="#workload">Workload HA: PDBs, replicas, topology spread</a></li>
+          <li><a href="#storage">Storage HA: Ceph &amp; data durability</a></li>
+          <li><a href="#vm">KubeVirt: live migration &amp; VM HA</a></li>
+          <li><a href="#gpu">GPU HA: there's no such thing — plan around it</a></li>
+          <li><a href="#failure">Failure scenarios &amp; what happens</a></li>
+          <li><a href="#runbook">Runbook: node maintenance &amp; recovery</a></li>
+        </ul>
+      </div>
+
+      <h2 id="why3">Why 3 nodes specifically?</h2>
+      <p>HA in distributed systems is mostly about <strong>quorum</strong>: a majority of voting members must agree. With 3 voting members you can lose 1 and still have 2 — a majority. With 2 you can lose 0 and still have a majority; lose 1 and you're stuck. So:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Cluster size</th><th>Tolerates losing</th><th>Notes</th></tr></thead>
+          <tbody>
+            <tr><td>1</td><td>0</td><td>Not HA. A test bench.</td></tr>
+            <tr><td>2</td><td>0</td><td>Worse than 1: split-brain risk.</td></tr>
+            <tr><td><strong>3</strong></td><td><strong>1</strong></td><td><strong>Sweet spot for a lab.</strong></td></tr>
+            <tr><td>5</td><td>2</td><td>Production etcd recommendation.</td></tr>
+            <tr><td>7</td><td>3</td><td>Diminishing returns; more chatter.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>This applies to <strong>etcd</strong>, to <strong>Ceph mons</strong>, and to anything else that does Raft/Paxos. Your 3 nodes give you exactly one node's worth of fault tolerance — plan everything around that fact.</p>
+
+      <h2 id="cp">Control-plane HA</h2>
+      <p>All three nodes run <code>etcd</code>, <code>kube-apiserver</code>, <code>kube-controller-manager</code>, and <code>kube-scheduler</code> — the <strong>stacked control plane</strong> pattern. Apply this even though your nodes also run workloads.</p>
+      <div class="diagram">    ┌────────────┐    ┌────────────┐    ┌────────────┐
+    │  node-01   │    │  node-02   │    │  node-03   │
+    │            │    │            │    │            │
+    │  apiserver │◀──▶│  apiserver │◀──▶│  apiserver │
+    │  etcd  ◀───┼────┼─▶  etcd ◀──┼────┼──▶  etcd   │   Raft quorum
+    │  cm/sched  │    │  cm/sched  │    │  cm/sched  │   (leader-elected)
+    └────────────┘    └────────────┘    └────────────┘
+           ▲                ▲                  ▲
+           └────────────────┴──────────────────┘
+                            │
+                    kube-vip VIP 10.10.0.10
+                  (ARP-announced by leader)</div>
+      <p>What this buys you:</p>
+      <ul>
+        <li><strong>etcd</strong>: 3-member Raft cluster, tolerates 1 failure. <code>etcdctl endpoint status</code> should show one Leader, two Followers, all healthy.</li>
+        <li><strong>kube-apiserver</strong>: stateless, all three serve traffic; kube-vip puts a single VIP in front. Clients always talk to <code>10.10.0.10:6443</code>.</li>
+        <li><strong>controller-manager</strong> &amp; <strong>scheduler</strong>: run as active-passive via lease-based leader election. Failover is ~15 seconds.</li>
+      </ul>
+      <div class="callout warn">
+        <div class="label">Back etcd up</div>
+        <p>HA protects against <em>node loss</em>, not <em>corruption</em>. Snapshot etcd nightly (and before any cluster upgrade) and stash it off-cluster:</p>
+        <pre><code>$ ETCDCTL_API=3 etcdctl --endpoints=https://127.0.0.1:2379 \
+    --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+    --cert=/etc/kubernetes/pki/etcd/server.crt \
+    --key=/etc/kubernetes/pki/etcd/server.key \
+    snapshot save /backup/etcd-$(date +%F).db</code></pre>
+      </div>
+
+      <h2 id="vip">VIP &amp; load balancing with kube-vip</h2>
+      <p>You need <em>one address</em> for the API server that survives any single node failure. In a bare-metal lab without an F5/HAProxy, the canonical answer is <strong>kube-vip</strong> running as a static pod on each control-plane node.</p>
+<pre><code><span class="cmt"># /etc/kubernetes/manifests/kube-vip.yaml — static pod on each cp node</span>
+<span class="key">apiVersion</span>: v1
+<span class="key">kind</span>: Pod
+<span class="key">metadata</span>:
+  <span class="key">name</span>: kube-vip
+  <span class="key">namespace</span>: kube-system
+<span class="key">spec</span>:
+  <span class="key">hostNetwork</span>: true
+  <span class="key">containers</span>:
+  - <span class="key">name</span>: kube-vip
+    <span class="key">image</span>: ghcr.io/kube-vip/kube-vip:v0.8.4
+    <span class="key">args</span>:
+      - manager
+    <span class="key">env</span>:
+      - { <span class="key">name</span>: vip_arp,      <span class="key">value</span>: <span class="str">"true"</span> }
+      - { <span class="key">name</span>: vip_interface,<span class="key">value</span>: <span class="str">"bond0"</span> }
+      - { <span class="key">name</span>: address,      <span class="key">value</span>: <span class="str">"10.10.0.10"</span> }
+      - { <span class="key">name</span>: port,         <span class="key">value</span>: <span class="str">"6443"</span> }
+      - { <span class="key">name</span>: cp_enable,    <span class="key">value</span>: <span class="str">"true"</span> }
+      - { <span class="key">name</span>: svc_enable,   <span class="key">value</span>: <span class="str">"true"</span> }   <span class="cmt"># also do LB for Services</span>
+      - { <span class="key">name</span>: lb_enable,    <span class="key">value</span>: <span class="str">"true"</span> }
+    <span class="key">securityContext</span>:
+      <span class="key">capabilities</span>:
+        <span class="key">add</span>: [<span class="str">"NET_ADMIN"</span>, <span class="str">"NET_RAW"</span>, <span class="str">"SYS_TIME"</span>]
+</code></pre>
+      <p>kube-vip can also act as a service load balancer in L2 (ARP) mode — that's enough for a lab and avoids running MetalLB separately. If you want BGP, swap in MetalLB or run kube-vip in BGP mode and peer with your ToR switch.</p>
+
+      <h2 id="workload">Workload HA</h2>
+      <h3>Replicas, anti-affinity, topology spread</h3>
+      <p>For any stateless service you care about (ingress, observability, ML-serving frontends, etc.) the recipe is:</p>
+      <ol>
+        <li>Run <strong>at least 2 replicas</strong> (3 if you can afford it).</li>
+        <li>Use <strong>topology spread constraints</strong> to scatter them across nodes.</li>
+        <li>Set a <strong>PodDisruptionBudget</strong> so voluntary disruptions (drains, upgrades) can't take the whole service down.</li>
+      </ol>
+<pre><code><span class="key">apiVersion</span>: apps/v1
+<span class="key">kind</span>: Deployment
+<span class="key">metadata</span>: { <span class="key">name</span>: triton, <span class="key">namespace</span>: serving }
+<span class="key">spec</span>:
+  <span class="key">replicas</span>: 3
+  <span class="key">selector</span>: { <span class="key">matchLabels</span>: { app: triton } }
+  <span class="key">template</span>:
+    <span class="key">metadata</span>: { <span class="key">labels</span>: { app: triton } }
+    <span class="key">spec</span>:
+      <span class="key">topologySpreadConstraints</span>:
+        - <span class="key">maxSkew</span>: 1
+          <span class="key">topologyKey</span>: kubernetes.io/hostname
+          <span class="key">whenUnsatisfiable</span>: DoNotSchedule
+          <span class="key">labelSelector</span>: { <span class="key">matchLabels</span>: { app: triton } }
+      <span class="key">containers</span>:
+        - <span class="key">name</span>: triton
+          <span class="key">image</span>: nvcr.io/nvidia/tritonserver:24.08-py3
+          <span class="key">resources</span>:
+            <span class="key">limits</span>: { nvidia.com/gpu: <span class="num">1</span> }
+---
+<span class="key">apiVersion</span>: policy/v1
+<span class="key">kind</span>: PodDisruptionBudget
+<span class="key">metadata</span>: { <span class="key">name</span>: triton-pdb, <span class="key">namespace</span>: serving }
+<span class="key">spec</span>:
+  <span class="key">minAvailable</span>: 2
+  <span class="key">selector</span>: { <span class="key">matchLabels</span>: { app: triton } }
+</code></pre>
+
+      <h3>What about stateful workloads?</h3>
+      <p>For stateful workloads (databases, message queues), prefer an <strong>operator that knows how to do HA</strong> — Postgres via CloudNativePG, Kafka via Strimzi, Redis via Redis Operator. These manage quorum and replica failover correctly. Don't try to roll your own with raw StatefulSets.</p>
+
+      <h2 id="storage">Storage HA</h2>
+      <p>Ceph is your storage HA layer. With <strong>3× replication</strong> across 3 nodes:</p>
+      <ul>
+        <li>One full node can die and every volume is still readable/writable from the surviving two.</li>
+        <li>Ceph will start re-replicating once it gives up on the lost OSDs (default 10 minutes) — and it'll need free space on the remaining nodes to do that, so don't fill Ceph past ~70%.</li>
+        <li>Mons and MGRs are placed one per node by the Rook scheduler. Mon quorum is 2/3 after a node loss — still healthy.</li>
+      </ul>
+      <div class="callout warn">
+        <div class="label">Mind your failure domain</div>
+        <p>The default Ceph CRUSH rule replicates by <em>host</em>, which is exactly what you want with 3 nodes. If you ever run all OSDs on one node, you've reduced durability to <em>disk-level</em> only — verify with <code>ceph osd crush rule dump</code>.</p>
+      </div>
+
+      <h2 id="vm">KubeVirt: live migration &amp; VM HA</h2>
+      <p>For VMs that need to survive a node failure or be drained for maintenance:</p>
+      <ul>
+        <li><strong>Live migration</strong>: the VM is copied to another node while running. Requires <strong>shared storage</strong> (your Ceph RBD volumes qualify) and the <code>LiveMigration</code> feature gate.</li>
+        <li><strong>EvictionStrategy: LiveMigrate</strong> on the VirtualMachineInstance — node drains will live-migrate instead of killing the VM.</li>
+        <li><strong>RunStrategy: Always</strong> on the VirtualMachine — KubeVirt restarts the VM if it ever stops.</li>
+      </ul>
+<pre><code><span class="key">apiVersion</span>: kubevirt.io/v1
+<span class="key">kind</span>: VirtualMachine
+<span class="key">metadata</span>: { <span class="key">name</span>: jupyter-vm, <span class="key">namespace</span>: vms }
+<span class="key">spec</span>:
+  <span class="key">runStrategy</span>: Always
+  <span class="key">template</span>:
+    <span class="key">spec</span>:
+      <span class="key">evictionStrategy</span>: LiveMigrate
+      <span class="key">domain</span>:
+        <span class="key">cpu</span>: { <span class="key">cores</span>: <span class="num">8</span>, <span class="key">model</span>: host-passthrough }
+        <span class="key">memory</span>: { <span class="key">guest</span>: <span class="str">"32Gi"</span> }
+        <span class="key">devices</span>:
+          <span class="key">disks</span>:
+            - { <span class="key">name</span>: rootdisk, <span class="key">disk</span>: { <span class="key">bus</span>: virtio } }
+      <span class="key">volumes</span>:
+        - <span class="key">name</span>: rootdisk
+          <span class="key">dataVolume</span>: { <span class="key">name</span>: jupyter-root }   <span class="cmt"># RBD-backed, RWX</span>
+</code></pre>
+      <div class="callout">
+        <div class="label">Live migration vs. GPU</div>
+        <p>A VM with a <strong>passthrough GPU</strong> <em>cannot</em> be live-migrated — the device state is opaque to the hypervisor. <strong>vGPU</strong> can sometimes be migrated between identically-configured hosts, but the safe lab assumption is "GPU VM = pinned VM". For HA, prefer container workloads on GPUs and reserve passthrough for things that genuinely need it.</p>
+      </div>
+
+      <h2 id="gpu">GPU HA: there is no such thing</h2>
+      <p>An A40 isn't a network packet — you can't replicate one. If a GPU dies, the workload using it dies. What you <em>can</em> do:</p>
+      <ul>
+        <li><strong>Spread replicas across GPUs/nodes.</strong> Three Triton replicas, one per node, with a Service in front. One GPU dies → 2 replicas keep serving.</li>
+        <li><strong>Use a Service of type LoadBalancer + readiness probes</strong> so DCGM-detected GPU failures kick the bad pod out of rotation.</li>
+        <li><strong>Run DCGM health checks</strong> via the GPU Operator's <code>gpu-feature-discovery</code> and <code>dcgm-exporter</code>. A failing GPU shows up as a node condition; cordon + drain the node to evacuate.</li>
+        <li><strong>Don't oversubscribe critical workloads.</strong> Use exclusive GPUs (<code>nvidia.com/gpu: 1</code>) for jobs that <em>must</em> keep running; time-slicing or vGPU for everything else.</li>
+        <li><strong>Long training jobs: checkpoint to Ceph</strong>. If a node dies during training, the next pod restart resumes from the last checkpoint.</li>
+      </ul>
+
+      <h2 id="failure">Failure scenarios &amp; what happens</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Failure</th><th>Cluster state</th><th>Your action</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>One node powers off</td>
+              <td>etcd: 2/3 quorum (healthy). Pods/VMs from that node go pending; KubeVirt VMs with <code>RunStrategy: Always</code> restart elsewhere if they had Ceph-backed disks. Ceph degrades but stays writable; rebalances after the OSD-out timeout.</td>
+              <td>Power node back on. Wait for OSDs to rejoin. <code>ceph -s</code> should return to HEALTH_OK.</td>
+            </tr>
+            <tr>
+              <td>One node's NIC fails</td>
+              <td>Same as power-off from the cluster's perspective.</td>
+              <td>kubelet will mark NotReady after ~40s; pods evicted after the eviction-timeout (default 5 min). Replace NIC.</td>
+            </tr>
+            <tr>
+              <td>One A40 fails</td>
+              <td>Pods with <code>nvidia.com/gpu</code> on that card go into CrashLoopBackOff or error. The other A40 in the node is fine.</td>
+              <td>DCGM-exporter alert fires. Drain that node, schedule HPE on-site, replace GPU.</td>
+            </tr>
+            <tr>
+              <td>Two nodes lost simultaneously</td>
+              <td><span class="pill warn">Outage.</span> etcd loses quorum (1/3). API server unavailable. Ceph drops to 1/3 mons. Existing pods may keep running but the cluster is read-only.</td>
+              <td>Bring at least one node back. If both are unrecoverable, restore etcd from snapshot on a new node.</td>
+            </tr>
+            <tr>
+              <td>All 3 nodes power-cycle</td>
+              <td>Cluster comes back up on its own; etcd re-elects a leader; KubeVirt VMs with <code>RunStrategy: Always</code> resume; Ceph rebalances.</td>
+              <td>Watch <code>kubectl get nodes</code>, <code>ceph -s</code>, <code>kubectl get vmi -A</code>.</td>
+            </tr>
+            <tr>
+              <td>Driver upgrade goes wrong on 1 node</td>
+              <td>NVIDIA Operator's <code>nvidia-driver-daemonset</code> on that node CrashLoops; GPU pods on that node fail.</td>
+              <td>Roll back the driver DaemonSet, or cordon the bad node and let pods reschedule.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="runbook">Runbook: node maintenance &amp; recovery</h2>
+      <h3>Planned maintenance on a node</h3>
+<pre><code><span class="cmt"># 1. Cordon — stop new schedules</span>
+$ kubectl cordon node-02
+
+<span class="cmt"># 2. Drain — evict pods (and trigger VM live migration via EvictionStrategy)</span>
+$ kubectl drain node-02 \
+    --ignore-daemonsets \
+    --delete-emptydir-data \
+    --pod-selector='!kubevirt.io/schedulable' \
+    --timeout=10m
+
+<span class="cmt"># 3. Live migrate any remaining VMs explicitly</span>
+$ for vmi in $(kubectl get vmi -A -o jsonpath='{range .items[?(@.spec.nodeName=="node-02")]}{.metadata.namespace} {.metadata.name}{"\n"}{end}'); do
+    kubectl virt migrate $vmi
+  done
+
+<span class="cmt"># 4. Watch Ceph stay green during the maintenance window</span>
+$ watch -n2 'kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph -s'
+
+<span class="cmt"># 5. Do the work (BIOS update, fan replace, etc.), then:</span>
+$ kubectl uncordon node-02</code></pre>
+
+      <h3>Restoring etcd from snapshot</h3>
+<pre><code><span class="cmt"># If the entire control plane is lost — bring up one node first, then:</span>
+$ ETCDCTL_API=3 etcdctl snapshot restore /backup/etcd-2026-05-12.db \
+    --name node-01 \
+    --initial-cluster node-01=https://10.10.0.11:2380 \
+    --initial-cluster-token etcd-cluster-1 \
+    --initial-advertise-peer-urls https://10.10.0.11:2380 \
+    --data-dir /var/lib/etcd-restored
+
+<span class="cmt"># Point the etcd static pod at /var/lib/etcd-restored, start it,</span>
+<span class="cmt"># then join the other two nodes back as new etcd members.</span></code></pre>
+
+      <div class="callout tip">
+        <div class="label">Test your HA</div>
+        <p>HA strategies that have never been tested are wishes. Schedule a "chaos hour" once a month: power off one node, watch the cluster react, confirm workloads recover. Bonus points for scripting it with <a href="https://chaos-mesh.org/">Chaos Mesh</a>.</p>
+      </div>
+
+      <div class="page-nav">
+        <a href="architecture.html">
+          <span class="dir">← Previous</span>
+          <span class="title">2 · Cluster Architecture</span>
+        </a>
+        <a class="next" href="gpu-usage.html">
+          <span class="dir">Next →</span>
+          <span class="title">4 · Using GPU Resources</span>
+        </a>
+      </div>
+
+      <footer class="foot">A40 K8s Lab Documentation · High Availability.</footer>
+
+    </div>
+  </main>
+</div>
+</body>
+</html>

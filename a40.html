@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>The NVIDIA A40 GPU · A40 K8s Lab</title>
+<link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+<div class="layout">
+
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">A40</div>
+      <div>
+        <div class="title">A40 K8s Lab</div>
+        <div class="subtitle">3× DL380 · KubeVirt</div>
+      </div>
+    </div>
+
+    <div class="nav-group-label">Getting Started</div>
+    <nav class="nav">
+      <a href="index.html"><span class="num">0</span>Overview</a>
+    </nav>
+
+    <div class="nav-group-label">Foundation</div>
+    <nav class="nav">
+      <a href="a40.html" class="active"><span class="num">1</span>The A40 GPU</a>
+      <a href="architecture.html"><span class="num">2</span>Cluster Architecture</a>
+      <a href="ha.html"><span class="num">3</span>High Availability</a>
+    </nav>
+
+    <div class="nav-group-label">GPU on Kubernetes</div>
+    <nav class="nav">
+      <a href="gpu-usage.html"><span class="num">4</span>Using GPU Resources</a>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <div class="content">
+
+      <div class="page-head">
+        <div class="eyebrow">Chapter 1 · Foundation</div>
+        <h1>The NVIDIA A40 GPU</h1>
+        <p class="lead">
+          The A40 is NVIDIA's professional Ampere-generation accelerator built for
+          the data center. It's not a slightly-rebadged RTX card — it's a
+          passively-cooled, ECC-protected, vGPU-capable workhorse designed to be
+          shared across many users and many workloads. Here's why that matters
+          for your lab.
+        </p>
+      </div>
+
+      <div class="toc">
+        <div class="label">On this page</div>
+        <ul>
+          <li><a href="#what">What is the A40?</a></li>
+          <li><a href="#specs">Key specifications</a></li>
+          <li><a href="#perf">Performance numbers</a></li>
+          <li><a href="#vs">A40 vs. A100 vs. RTX A6000 vs. L40</a></li>
+          <li><a href="#workloads">What is the A40 good at?</a></li>
+          <li><a href="#sharing">GPU sharing modes</a></li>
+          <li><a href="#host">Host requirements (DL380 Gen10+)</a></li>
+        </ul>
+      </div>
+
+      <h2 id="what">What is the A40?</h2>
+      <p>
+        The A40 is built on the <strong>GA102 Ampere</strong> die — the same
+        silicon family as the GeForce RTX 3090 and the RTX A6000 — but packaged
+        and configured for the data center. Practically that means:
+      </p>
+      <ul>
+        <li><strong>Passively cooled, dual-slot, full-height full-length PCIe Gen4</strong> card. Your DL380 supplies the airflow.</li>
+        <li><strong>48 GB GDDR6 with ECC</strong>, double the memory of an RTX 3090 and protected against silent bit-flips.</li>
+        <li><strong>NVIDIA vGPU support</strong> (with a separate license) — partition one A40 into multiple virtual GPUs handed to VMs.</li>
+        <li><strong>NVENC / NVDEC and full RT cores</strong> — unlike the A100, the A40 keeps the graphics pipeline, RT cores, and video engines.</li>
+        <li><strong>No NVLink between cards in DL380 Gen10+</strong> — A40s talk to each other over PCIe Gen4 x16.</li>
+      </ul>
+      <div class="callout">
+        <div class="label">Mental model</div>
+        <p>Think of the A40 as <em>"the A100's graphics-and-virtualization cousin."</em> The A100 is pure compute; the A40 trades some FP64 horsepower for RT cores, NVENC, display engines, and vGPU — making it ideal for mixed AI + visualization + VDI labs.</p>
+      </div>
+
+      <h2 id="specs">Key specifications</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Property</th><th>Value</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Architecture</td><td>NVIDIA Ampere (GA102)</td></tr>
+            <tr><td>CUDA Cores</td><td>10,752</td></tr>
+            <tr><td>Tensor Cores</td><td>336 (3rd generation)</td></tr>
+            <tr><td>RT Cores</td><td>84 (2nd generation)</td></tr>
+            <tr><td>Memory</td><td>48 GB GDDR6 with ECC</td></tr>
+            <tr><td>Memory Bandwidth</td><td>696 GB/s</td></tr>
+            <tr><td>Memory Bus</td><td>384-bit</td></tr>
+            <tr><td>Interconnect</td><td>PCIe Gen4 x16 (no NVLink on A40 in standard config)</td></tr>
+            <tr><td>Form Factor</td><td>Dual-slot, full-height, full-length (FHFL)</td></tr>
+            <tr><td>Cooling</td><td>Passive (server-supplied airflow)</td></tr>
+            <tr><td>Max Power (TGP)</td><td>300 W</td></tr>
+            <tr><td>Power Connector</td><td>1× EPS / CPU 8-pin (NOT a PCIe 8-pin)</td></tr>
+            <tr><td>vGPU Support</td><td>Yes (NVIDIA vGPU / AI Enterprise license required)</td></tr>
+            <tr><td>MIG Support</td><td>No (MIG is A100/H100/H200 only)</td></tr>
+            <tr><td>NVENC / NVDEC</td><td>1× NVENC, 2× NVDEC (7th gen / 5th gen)</td></tr>
+            <tr><td>Display Outputs</td><td>3× DisplayPort 1.4 (disabled by default in server mode)</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout warn">
+        <div class="label">Power cable gotcha</div>
+        <p>The A40 uses a single <strong>CPU/EPS-style 8-pin</strong> connector, <em>not</em> the PCIe 8-pin you might be used to. HPE ships the correct cable kit for DL380 Gen10+ — make sure you have it before installing.</p>
+      </div>
+
+      <h2 id="perf">Performance numbers</h2>
+      <p>Per-GPU peak rates, and your cluster total across all six A40s:</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Precision</th><th>Per A40</th><th>Cluster (6× A40)</th><th>Typical use</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>FP64</td><td>0.58 TFLOPS</td><td>~3.5 TFLOPS</td><td>HPC (A40 is weak here — pick A100/H100 if FP64 matters)</td></tr>
+            <tr><td>FP32</td><td>37.4 TFLOPS</td><td>~224 TFLOPS</td><td>Graphics, traditional ML training</td></tr>
+            <tr><td>TF32 (Tensor)</td><td>74.8 TFLOPS</td><td>~449 TFLOPS</td><td>Mixed-precision training (default in PyTorch on Ampere+)</td></tr>
+            <tr><td>TF32 w/ sparsity</td><td>149.7 TFLOPS</td><td>~898 TFLOPS</td><td>Sparse training / pruned models</td></tr>
+            <tr><td>BF16 / FP16</td><td>149.7 TFLOPS</td><td>~898 TFLOPS</td><td>LLM training / fine-tuning</td></tr>
+            <tr><td>BF16/FP16 w/ sparsity</td><td>299.4 TFLOPS</td><td>~1.8 PFLOPS</td><td>Sparse inference</td></tr>
+            <tr><td>INT8 (Tensor)</td><td>299 TOPS</td><td>~1,795 TOPS</td><td>Quantized inference</td></tr>
+            <tr><td>INT4 (Tensor)</td><td>598 TOPS</td><td>~3,591 TOPS</td><td>Aggressive quantization / edge-style inference</td></tr>
+            <tr><td>RT Core</td><td>73 TFLOPS</td><td>~437 TFLOPS</td><td>Ray-traced rendering, Omniverse</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout tip">
+        <div class="label">What this means for LLMs</div>
+        <p>With <strong>48 GB</strong> per GPU you can hold a <strong>~13B param model in FP16</strong> on a single A40 with headroom for KV-cache, or run a <strong>70B model quantized to 4-bit</strong> across two A40s in one node via tensor parallelism over PCIe Gen4. Fine-tuning a 7–13B model with LoRA on a single A40 is comfortable.</p>
+      </div>
+
+      <h2 id="vs">A40 vs. A100 vs. RTX A6000 vs. L40</h2>
+      <p>Where the A40 sits in NVIDIA's lineup, simplified:</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th></th><th>A40</th><th>A100 (80GB)</th><th>RTX A6000</th><th>L40 / L40S</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Architecture</td><td>Ampere</td><td>Ampere</td><td>Ampere</td><td>Ada Lovelace</td></tr>
+            <tr><td>Memory</td><td>48 GB GDDR6</td><td>80 GB HBM2e</td><td>48 GB GDDR6</td><td>48 GB GDDR6</td></tr>
+            <tr><td>Mem Bandwidth</td><td>696 GB/s</td><td>2,039 GB/s</td><td>768 GB/s</td><td>864 GB/s</td></tr>
+            <tr><td>FP32</td><td>37.4 TF</td><td>19.5 TF</td><td>38.7 TF</td><td>90.5 TF (L40S)</td></tr>
+            <tr><td>FP16 Tensor</td><td>149.7 TF</td><td>312 TF</td><td>154.8 TF</td><td>362.1 TF (L40S)</td></tr>
+            <tr><td>FP64</td><td>0.58 TF</td><td>9.7 TF</td><td>1.2 TF</td><td>1.4 TF</td></tr>
+            <tr><td>RT Cores</td><td>Yes</td><td>No</td><td>Yes</td><td>Yes</td></tr>
+            <tr><td>NVENC</td><td>Yes</td><td>No</td><td>Yes</td><td>Yes (3×)</td></tr>
+            <tr><td>MIG</td><td>No</td><td>Yes (7-way)</td><td>No</td><td>No</td></tr>
+            <tr><td>vGPU</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
+            <tr><td>Cooling</td><td>Passive</td><td>Passive</td><td>Active</td><td>Passive</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The takeaway: the A40 is the strongest data-center Ampere card that <em>still has the graphics pipeline intact</em>. If your workload is pure FP64 HPC you want A100; for everything else — training, inference, rendering, VDI — the A40 is a versatile, well-balanced pick.</p>
+
+      <h2 id="workloads">What is the A40 good at?</h2>
+      <div class="feature-grid">
+        <div class="feature">
+          <div class="icon">∑</div>
+          <h3>AI training & fine-tuning</h3>
+          <p>48 GB lets you fine-tune 7–13B LLMs with LoRA on a single GPU, or train mid-sized vision/diffusion models comfortably.</p>
+        </div>
+        <div class="feature">
+          <div class="icon">▶</div>
+          <h3>AI inference at scale</h3>
+          <p>299 INT8 TOPS per card. Time-slice or vGPU one A40 across many inference pods.</p>
+        </div>
+        <div class="feature">
+          <div class="icon">◐</div>
+          <h3>Virtual workstations / VDI</h3>
+          <p>vGPU profiles (A40-1B through A40-48Q) for CAD, 3D, Omniverse, or developer workstations served from KubeVirt VMs.</p>
+        </div>
+        <div class="feature">
+          <div class="icon">✦</div>
+          <h3>Rendering & visualization</h3>
+          <p>RT cores + NVENC make it strong for OptiX, Blender Cycles, Omniverse, and remote streaming.</p>
+        </div>
+        <div class="feature">
+          <div class="icon">▥</div>
+          <h3>Mixed lab workloads</h3>
+          <p>The whole point of a lab: training during the day, inference benchmarks at night, a GPU passed through to a Windows VM on weekends.</p>
+        </div>
+        <div class="feature">
+          <div class="icon">⌬</div>
+          <h3>Where it's <em>weak</em></h3>
+          <p>FP64 HPC, bandwidth-bound HBM workloads (large-batch transformer pretraining), and anything that wants NVLink/NVSwitch.</p>
+        </div>
+      </div>
+
+      <h2 id="sharing">GPU sharing modes the A40 supports</h2>
+      <p>The A40 can be carved up in four meaningfully different ways. Pick based on isolation requirements:</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Mode</th><th>Isolation</th><th>License?</th><th>Best for</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Exclusive</strong> (1 GPU → 1 workload)</td><td>Hard</td><td>No</td><td>Big training jobs that need every TFLOP</td></tr>
+            <tr><td><strong>Time-slicing</strong> (k8s device plugin)</td><td>None (cooperative)</td><td>No</td><td>Dev/test, many small inference pods</td></tr>
+            <tr><td><strong>MPS</strong> (Multi-Process Service)</td><td>Soft (shared context)</td><td>No</td><td>Several CUDA processes from <em>one</em> user, lower overhead than time-slice</td></tr>
+            <tr><td><strong>vGPU</strong> (mediated devices)</td><td>Hard (HW partitioning)</td><td><strong>Yes</strong> — NVIDIA AI Enterprise / vGPU</td><td>Multi-tenant VDI, KubeVirt VMs with isolated GPU slices</td></tr>
+            <tr><td><strong>MIG</strong></td><td>—</td><td>—</td><td><span class="pill warn">Not supported on A40</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>You'll see all four exercised in <a href="gpu-usage.html">Chapter 4</a>.</p>
+
+      <h2 id="host">Host requirements on DL380 Gen10 Plus</h2>
+      <p>The DL380 Gen10 Plus is fully qualified for the A40 — but you need to plan for a few things:</p>
+      <ul>
+        <li><strong>Riser slots</strong>: an A40 is FHFL dual-slot. You'll want the GPU-capable riser kit (primary + secondary) to fit 2 cards.</li>
+        <li><strong>High-performance heatsinks</strong> and <strong>high-perf fans</strong> are required — the A40 is passively cooled and relies on chassis airflow.</li>
+        <li><strong>800W+ power supplies</strong>, redundant. With 2× A40 @ 300W you need real headroom; HPE recommends the 1600W or 1800W kits.</li>
+        <li><strong>BIOS settings</strong>:
+          <ul>
+            <li>Workload Profile: <code>Virtualization - Max Performance</code> (or <code>High Performance Compute</code>).</li>
+            <li>Enable <code>Intel VT-d</code> and <code>SR-IOV</code> (the latter only if you plan to do vGPU).</li>
+            <li>Enable <code>Above 4G Decoding</code> / <code>PCIe 64-bit BAR</code>.</li>
+            <li>Disable C-states for latency-sensitive AI inference (optional).</li>
+          </ul>
+        </li>
+        <li><strong>Firmware</strong>: bring iLO and System ROM to the latest SPP before installing the GPU.</li>
+      </ul>
+
+      <div class="callout tip">
+        <div class="label">Quick check after install</div>
+        <p>Boot the host and run <code>lspci | grep -i nvidia</code> — you should see two <code>GA102GL [A40]</code> lines per node, each as <code>3D controller</code>. If only one shows up, check seating and the EPS power cable.</p>
+      </div>
+
+      <pre><code><span class="cmt"># On each DL380 node, after the NVIDIA driver is installed:</span>
+$ nvidia-smi --query-gpu=index,name,memory.total,driver_version,vbios_version --format=csv
+index, name, memory.total [MiB], driver_version, vbios_version
+0, NVIDIA A40, 46068 MiB, 550.90.07, 94.02.5C.00.02
+1, NVIDIA A40, 46068 MiB, 550.90.07, 94.02.5C.00.02
+</code></pre>
+
+      <div class="page-nav">
+        <a href="index.html">
+          <span class="dir">← Previous</span>
+          <span class="title">0 · Overview</span>
+        </a>
+        <a class="next" href="architecture.html">
+          <span class="dir">Next →</span>
+          <span class="title">2 · Cluster Architecture</span>
+        </a>
+      </div>
+
+      <footer class="foot">
+        A40 K8s Lab Documentation · The A40 GPU.
+      </footer>
+
+    </div>
+  </main>
+</div>
+</body>
+</html>

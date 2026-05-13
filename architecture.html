@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Cluster Architecture · A40 K8s Lab</title>
+<link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+<div class="layout">
+
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">A40</div>
+      <div>
+        <div class="title">A40 K8s Lab</div>
+        <div class="subtitle">3× DL380 · KubeVirt</div>
+      </div>
+    </div>
+
+    <div class="nav-group-label">Getting Started</div>
+    <nav class="nav">
+      <a href="index.html"><span class="num">0</span>Overview</a>
+    </nav>
+
+    <div class="nav-group-label">Foundation</div>
+    <nav class="nav">
+      <a href="a40.html"><span class="num">1</span>The A40 GPU</a>
+      <a href="architecture.html" class="active"><span class="num">2</span>Cluster Architecture</a>
+      <a href="ha.html"><span class="num">3</span>High Availability</a>
+    </nav>
+
+    <div class="nav-group-label">GPU on Kubernetes</div>
+    <nav class="nav">
+      <a href="gpu-usage.html"><span class="num">4</span>Using GPU Resources</a>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <div class="content">
+
+      <div class="page-head">
+        <div class="eyebrow">Chapter 2 · Foundation</div>
+        <h1>Cluster Architecture</h1>
+        <p class="lead">
+          A recommended topology for three DL380 Gen10 Plus nodes running
+          Kubernetes + KubeVirt. The design is deliberately
+          <strong>hyperconverged</strong>: every node runs control-plane, storage,
+          virtualization, and GPU workloads — because you only have three of them
+          and they each have substantial RAM and CPU to spare.
+        </p>
+      </div>
+
+      <div class="toc">
+        <div class="label">On this page</div>
+        <ul>
+          <li><a href="#topology">Reference topology</a></li>
+          <li><a href="#nodes">Node roles & sizing</a></li>
+          <li><a href="#network">Networking (CNI + Multus)</a></li>
+          <li><a href="#os">OS & kernel choices</a></li>
+          <li><a href="#k8s">Kubernetes distribution & installation</a></li>
+          <li><a href="#storage">Storage layer</a></li>
+          <li><a href="#kubevirt">KubeVirt & CDI</a></li>
+          <li><a href="#operators">Recommended operators &amp; add-ons</a></li>
+          <li><a href="#bootstrap">A bootstrap checklist</a></li>
+        </ul>
+      </div>
+
+      <h2 id="topology">Reference topology</h2>
+      <div class="diagram">                          ╔══════════════════════════════╗
+                          ║   Lab Network — 10.10.0.0/24  ║
+                          ║   VIP: 10.10.0.10 (kube-vip)  ║
+                          ╚══════════╤═══════════════════╝
+                                     │
+        ┌────────────────────────────┼────────────────────────────┐
+        │                            │                            │
+ ┌──────┴──────────┐         ┌───────┴─────────┐         ┌────────┴────────┐
+ │  node-01        │         │  node-02        │         │  node-03        │
+ │  DL380 Gen10+   │         │  DL380 Gen10+   │         │  DL380 Gen10+   │
+ │                 │         │                 │         │                 │
+ │  kube-apiserver │         │  kube-apiserver │         │  kube-apiserver │
+ │  etcd           │◀───────▶│  etcd           │◀───────▶│  etcd           │
+ │  controller-mgr │         │  controller-mgr │         │  controller-mgr │
+ │  scheduler      │         │  scheduler      │         │  scheduler      │
+ │  kubelet        │         │  kubelet        │         │  kubelet        │
+ │                 │         │                 │         │                 │
+ │  Cilium agent   │         │  Cilium agent   │         │  Cilium agent   │
+ │  Rook-Ceph OSD  │         │  Rook-Ceph OSD  │         │  Rook-Ceph OSD  │
+ │  virt-handler   │         │  virt-handler   │         │  virt-handler   │
+ │  nvidia-dev-pl  │         │  nvidia-dev-pl  │         │  nvidia-dev-pl  │
+ │                 │         │                 │         │                 │
+ │  2× A40 (PCIe)  │         │  2× A40 (PCIe)  │         │  2× A40 (PCIe)  │
+ └─────────────────┘         └─────────────────┘         └─────────────────┘
+        │                            │                            │
+        └────── 25 GbE storage / 10 GbE k8s / 1 GbE iLO mgmt ──────┘</div>
+
+      <h2 id="nodes">Node roles &amp; sizing</h2>
+      <p>For a 3-node lab, the cleanest pattern is <strong>3 stacked control-plane nodes that also run workloads</strong>. The control-plane taint is removed so KubeVirt VMs and GPU pods can land anywhere. With DL380-class iron this is fine — control plane consumes &lt; 4 vCPU and ~8 GB RAM per node.</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Resource</th><th>Per node (suggested)</th><th>Reserved for system</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>CPU</td><td>2× Intel Xeon Gold (e.g. 6338 / 32C)</td><td><code>--kube-reserved cpu=2,memory=4Gi</code><br><code>--system-reserved cpu=1,memory=2Gi</code></td></tr>
+            <tr><td>RAM</td><td>256 – 512 GB DDR4-3200</td><td>~8 GB total for kube/system</td></tr>
+            <tr><td>Local NVMe (OS)</td><td>2× 480 GB M.2 (RAID-1)</td><td>OS + container images</td></tr>
+            <tr><td>Local NVMe (Ceph)</td><td>2–4× 1.92 TB U.2 NVMe</td><td>Ceph OSDs, exposed raw to Rook</td></tr>
+            <tr><td>GPU</td><td>2× NVIDIA A40 (48 GB)</td><td>Bound to <code>nvidia-device-plugin</code> or KubeVirt mediated devices</td></tr>
+            <tr><td>NIC</td><td>2× 25 GbE (LACP) + 1× iLO</td><td>Bond0 for k8s/pod, optional VLANs for storage</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout tip">
+        <div class="label">CPU pinning for GPU workloads</div>
+        <p>The DL380 Gen10+ is NUMA-aware. Each A40 sits on a specific PCIe root complex tied to one socket. For best performance, use the <strong>Topology Manager</strong> with <code>--topology-manager-policy=single-numa-node</code> and let the CPU Manager pin AI/ML pods to the NUMA node that owns their GPU.</p>
+      </div>
+
+      <h2 id="network">Networking</h2>
+      <h3>Physical layout</h3>
+      <ul>
+        <li><strong>Bond0 (LACP, 2× 25 GbE)</strong> — primary cluster traffic, pod network, service VIPs.</li>
+        <li><strong>VLAN-tagged sub-interface on bond0</strong> — Ceph public &amp; cluster network (you can split if you have more NICs).</li>
+        <li><strong>iLO 1 GbE</strong> — out-of-band management only; <em>never</em> part of the k8s data path.</li>
+      </ul>
+
+      <h3>CNI: Cilium (recommended)</h3>
+      <p>Cilium gives you eBPF datapath, network policy, Hubble observability, and — important for KubeVirt — proper support for VM-attached secondary networks via <strong>Multus</strong>.</p>
+<pre><code><span class="cmt"># Install Cilium with kube-proxy replacement & Hubble</span>
+$ cilium install \
+    --version 1.16.3 \
+    --set kubeProxyReplacement=true \
+    --set k8sServiceHost=10.10.0.10 \
+    --set k8sServicePort=6443 \
+    --set hubble.enabled=true \
+    --set hubble.relay.enabled=true \
+    --set hubble.ui.enabled=true \
+    --set bpf.masquerade=true \
+    --set ipam.mode=kubernetes
+</code></pre>
+
+      <h3>Multus for VM networking</h3>
+      <p>KubeVirt VMs usually need to talk to the rest of your lab on a real VLAN — not just the pod network. Install <strong>Multus CNI</strong> alongside Cilium so VMs can attach to a bridge or SR-IOV interface in addition to the default pod network.</p>
+<pre><code><span class="cmt"># NetworkAttachmentDefinition for a VLAN bridge VMs can bind to</span>
+<span class="key">apiVersion</span>: k8s.cni.cncf.io/v1
+<span class="key">kind</span>: NetworkAttachmentDefinition
+<span class="key">metadata</span>:
+  <span class="key">name</span>: vlan100-br
+  <span class="key">namespace</span>: vms
+<span class="key">spec</span>:
+  <span class="key">config</span>: |
+    {
+      "cniVersion": "0.3.1",
+      "name": "vlan100-br",
+      "type": "bridge",
+      "bridge": "br-vlan100",
+      "ipam": {}
+    }
+</code></pre>
+
+      <h2 id="os">OS &amp; kernel choices</h2>
+      <p>For a GPU + KubeVirt host, you want a stable, RPM-based distro with good NVIDIA driver support and a recent kernel for KVM features. Sensible options:</p>
+      <ul>
+        <li><strong>Ubuntu 22.04 LTS</strong> — easiest NVIDIA / GPU Operator path; well-tested with KubeVirt.</li>
+        <li><strong>Rocky Linux 9 / RHEL 9</strong> — HPE-supported, what you'd use if this graduates from "lab".</li>
+        <li><strong>SLES 15 SP5</strong> — also officially supported on DL380 Gen10+.</li>
+      </ul>
+      <p>Whatever you pick, make sure to:</p>
+      <ul>
+        <li>Enable IOMMU at boot: <code>intel_iommu=on iommu=pt</code> in the kernel cmdline (required for vGPU / passthrough).</li>
+        <li>Blacklist <code>nouveau</code> before installing the NVIDIA driver: <code>echo "blacklist nouveau" &gt; /etc/modprobe.d/nouveau-blacklist.conf</code>.</li>
+        <li>Disable swap (<code>swapoff -a</code> + remove from <code>/etc/fstab</code>).</li>
+        <li>Open firewall ports for kube-apiserver (6443), kubelet (10250), etcd (2379-2380), kube-vip ARP, and Ceph (3300, 6789, 6800-7300).</li>
+      </ul>
+
+      <h2 id="k8s">Kubernetes distribution &amp; installation</h2>
+      <p>Reasonable choices for a 3-node lab:</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Distro</th><th>Why pick it</th><th>Caveats</th></tr></thead>
+          <tbody>
+            <tr><td><strong>kubeadm + containerd</strong></td><td>Closest to upstream, most documentation matches.</td><td>You manage HA + upgrades yourself.</td></tr>
+            <tr><td><strong>RKE2</strong></td><td>Single-binary, includes etcd HA, CIS-hardened, great for labs.</td><td>Slightly opinionated; uses its own ingress / CNI defaults.</td></tr>
+            <tr><td><strong>k0s</strong></td><td>Even simpler than RKE2; good for hyperconverged.</td><td>Smaller ecosystem.</td></tr>
+            <tr><td><strong>OpenShift / OKD</strong></td><td>Comes with KubeVirt (OpenShift Virtualization) preintegrated.</td><td>Heavy; assumes 4.x machine ops.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Skeleton: kubeadm HA control plane on 3 nodes</h3>
+<pre><code><span class="cmt"># /etc/kubernetes/kubeadm-config.yaml (first control-plane node)</span>
+<span class="key">apiVersion</span>: kubeadm.k8s.io/v1beta3
+<span class="key">kind</span>: ClusterConfiguration
+<span class="key">kubernetesVersion</span>: v1.30.4
+<span class="key">controlPlaneEndpoint</span>: <span class="str">"10.10.0.10:6443"</span>   <span class="cmt"># kube-vip VIP</span>
+<span class="key">networking</span>:
+  <span class="key">podSubnet</span>: <span class="str">"10.244.0.0/16"</span>
+  <span class="key">serviceSubnet</span>: <span class="str">"10.96.0.0/16"</span>
+<span class="key">apiServer</span>:
+  <span class="key">certSANs</span>:
+    - 10.10.0.10
+    - kube-api.lab.local
+---
+<span class="key">apiVersion</span>: kubelet.config.k8s.io/v1beta1
+<span class="key">kind</span>: KubeletConfiguration
+<span class="key">cgroupDriver</span>: systemd
+<span class="key">topologyManagerPolicy</span>: single-numa-node
+<span class="key">cpuManagerPolicy</span>: static
+<span class="key">reservedSystemCPUs</span>: <span class="str">"0,1"</span>
+
+$ kubeadm init --config /etc/kubernetes/kubeadm-config.yaml --upload-certs
+
+<span class="cmt"># On the other two nodes, join as additional control-plane:</span>
+$ kubeadm join 10.10.0.10:6443 \
+    --token &lt;token&gt; \
+    --discovery-token-ca-cert-hash sha256:&lt;hash&gt; \
+    --control-plane --certificate-key &lt;cert-key&gt;
+
+<span class="cmt"># Remove the control-plane taint so VMs and GPU pods can schedule:</span>
+$ kubectl taint nodes --all node-role.kubernetes.io/control-plane-
+</code></pre>
+
+      <h2 id="storage">Storage layer</h2>
+      <p>You need three storage profiles in this lab:</p>
+      <ol>
+        <li><strong>Block (RWO)</strong> for VM disks and stateful workloads.</li>
+        <li><strong>File (RWX)</strong> for shared model weights, datasets, notebooks.</li>
+        <li><strong>Object (S3)</strong> for ML artifacts, MLflow, Triton model repos.</li>
+      </ol>
+      <p>For all three on three nodes, <strong>Rook-Ceph</strong> is the obvious choice — it ships RBD (block), CephFS (file), and RGW (object) from the same cluster, and survives a single node loss with 3× replication.</p>
+<pre><code><span class="cmt"># 3-node, 3-replica Ceph pool with Rook</span>
+<span class="key">apiVersion</span>: ceph.rook.io/v1
+<span class="key">kind</span>: CephCluster
+<span class="key">metadata</span>:
+  <span class="key">name</span>: rook-ceph
+  <span class="key">namespace</span>: rook-ceph
+<span class="key">spec</span>:
+  <span class="key">cephVersion</span>:
+    <span class="key">image</span>: quay.io/ceph/ceph:v18.2.4
+  <span class="key">dataDirHostPath</span>: /var/lib/rook
+  <span class="key">mon</span>:
+    <span class="key">count</span>: 3
+    <span class="key">allowMultiplePerNode</span>: false
+  <span class="key">storage</span>:
+    <span class="key">useAllNodes</span>: true
+    <span class="key">useAllDevices</span>: false
+    <span class="key">deviceFilter</span>: <span class="str">"^nvme[1-9]n1$"</span>   <span class="cmt"># skip nvme0 (OS)</span>
+  <span class="key">placement</span>:
+    <span class="key">osd</span>:
+      <span class="key">tolerations</span>:
+        - <span class="key">operator</span>: Exists
+</code></pre>
+      <p>Alternatives if Ceph is too heavy for your lab:</p>
+      <ul>
+        <li><strong>Longhorn</strong> — simpler block-only HA storage, good UI; no built-in object/file.</li>
+        <li><strong>OpenEBS Mayastor</strong> — NVMe-optimized block over NVMe-oF.</li>
+        <li><strong>NFS</strong> (single-node) — fine for non-critical RWX, no HA.</li>
+      </ul>
+
+      <h2 id="kubevirt">KubeVirt &amp; CDI</h2>
+      <p>KubeVirt lets you run KVM virtual machines as first-class Kubernetes objects. Pair it with the <strong>Containerized Data Importer (CDI)</strong> for VM disk image management.</p>
+<pre><code><span class="cmt"># Install KubeVirt</span>
+$ export VERSION=$(curl -s https://api.github.com/repos/kubevirt/kubevirt/releases/latest | jq -r .tag_name)
+$ kubectl create -f https://github.com/kubevirt/kubevirt/releases/download/${VERSION}/kubevirt-operator.yaml
+$ kubectl create -f https://github.com/kubevirt/kubevirt/releases/download/${VERSION}/kubevirt-cr.yaml
+
+<span class="cmt"># Install CDI</span>
+$ export CDI=$(curl -s https://api.github.com/repos/kubevirt/containerized-data-importer/releases/latest | jq -r .tag_name)
+$ kubectl create -f https://github.com/kubevirt/containerized-data-importer/releases/download/${CDI}/cdi-operator.yaml
+$ kubectl create -f https://github.com/kubevirt/containerized-data-importer/releases/download/${CDI}/cdi-cr.yaml
+
+<span class="cmt"># Enable live migration & feature gates we'll want for GPU passthrough</span>
+$ kubectl -n kubevirt patch kubevirt kubevirt --type=merge -p '{
+  "spec": {
+    "configuration": {
+      "developerConfiguration": {
+        "featureGates": ["LiveMigration","GPU","HostDevices","VMLiveUpdateFeatures"]
+      },
+      "migrationConfiguration": {
+        "parallelMigrationsPerCluster": 5,
+        "parallelOutboundMigrationsPerNode": 2,
+        "bandwidthPerMigration": "1Gi"
+      }
+    }
+  }
+}'</code></pre>
+
+      <div class="callout">
+        <div class="label">Where VMs and containers fit together</div>
+        <p>In your lab you'll typically run <em>containers</em> for ML training/serving (fast iteration, easy scaling) and <em>VMs</em> for things that don't containerize cleanly: Windows workstations with vGPU, legacy CUDA toolchains pinned to old drivers, kernel-development boxes, or a Triton inference server you want to live-migrate.</p>
+      </div>
+
+      <h2 id="operators">Recommended operators &amp; add-ons</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Layer</th><th>Component</th><th>Why</th></tr></thead>
+          <tbody>
+            <tr><td>GPU</td><td><strong>NVIDIA GPU Operator</strong></td><td>Driver, container toolkit, device plugin, DCGM, MIG manager, all in one</td></tr>
+            <tr><td>GPU (KubeVirt)</td><td><strong>NVIDIA vGPU host driver + KubeVirt mediated devices</strong></td><td>Hand vGPU slices to VMs</td></tr>
+            <tr><td>VMs</td><td><strong>KubeVirt</strong> + <strong>CDI</strong></td><td>Run VMs as pods, manage disk images</td></tr>
+            <tr><td>Storage</td><td><strong>Rook-Ceph</strong></td><td>HA block / file / object on local NVMe</td></tr>
+            <tr><td>Networking</td><td><strong>Cilium</strong> + <strong>Multus</strong></td><td>Pod network + VLAN/SR-IOV for VMs</td></tr>
+            <tr><td>Load balancing</td><td><strong>MetalLB</strong> or <strong>kube-vip</strong> (L2 mode)</td><td>Service type=LoadBalancer in a bare-metal lab</td></tr>
+            <tr><td>Ingress</td><td><strong>ingress-nginx</strong> or <strong>Traefik</strong></td><td>HTTP routing</td></tr>
+            <tr><td>Cert mgmt</td><td><strong>cert-manager</strong></td><td>TLS for the dashboard, Grafana, Hubble, etc.</td></tr>
+            <tr><td>Observability</td><td><strong>kube-prometheus-stack</strong> + <strong>DCGM-exporter</strong></td><td>Node, pod, and per-GPU metrics</td></tr>
+            <tr><td>Logging</td><td><strong>Loki</strong> + <strong>Promtail</strong></td><td>Lightweight log aggregation</td></tr>
+            <tr><td>GitOps</td><td><strong>Argo CD</strong> or <strong>Flux</strong></td><td>So you can rebuild the cluster from a repo</td></tr>
+            <tr><td>ML</td><td><strong>Kubeflow</strong>, <strong>KServe</strong>, <strong>JupyterHub</strong></td><td>The "why we built this" layer</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="bootstrap">A bootstrap checklist</h2>
+      <ol>
+        <li>Flash latest HPE SPP firmware on all 3 servers; configure iLO.</li>
+        <li>Install A40s, EPS power cables, high-perf fans &amp; heatsinks.</li>
+        <li>BIOS: enable VT-d, SR-IOV, Above-4G decoding; set Virtualization-Max-Performance profile.</li>
+        <li>Install base OS (Ubuntu 22.04 / Rocky 9) on RAID-1 M.2; leave NVMe U.2 drives raw for Ceph.</li>
+        <li>Configure kernel cmdline: <code>intel_iommu=on iommu=pt</code>; disable swap; blacklist nouveau.</li>
+        <li>Install containerd + kubeadm + kubelet pinned to your target version (e.g. v1.30.x).</li>
+        <li>Deploy kube-vip as a static pod on each node for the API VIP.</li>
+        <li><code>kubeadm init</code> on node-01; join node-02 and node-03 as control-plane.</li>
+        <li>Install Cilium (kube-proxy replacement) + Multus.</li>
+        <li>Deploy Rook-Ceph; create RBD, CephFS, RGW storage classes.</li>
+        <li>Install KubeVirt + CDI; enable LiveMigration / GPU / HostDevices feature gates.</li>
+        <li>Install the NVIDIA GPU Operator → see <a href="gpu-usage.html">Chapter 4</a>.</li>
+        <li>Install monitoring (Prometheus + DCGM-exporter); confirm per-GPU metrics flow.</li>
+        <li>Argo CD bootstrap; commit everything above as YAML.</li>
+      </ol>
+
+      <div class="page-nav">
+        <a href="a40.html">
+          <span class="dir">← Previous</span>
+          <span class="title">1 · The A40 GPU</span>
+        </a>
+        <a class="next" href="ha.html">
+          <span class="dir">Next →</span>
+          <span class="title">3 · High Availability</span>
+        </a>
+      </div>
+
+      <footer class="foot">A40 K8s Lab Documentation · Cluster Architecture.</footer>
+
+    </div>
+  </main>
+</div>
+</body>
+</html>

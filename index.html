@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>A40 K8s Lab · Documentation</title>
+<meta name="description" content="Documentation for building a Kubernetes lab on 3× HPE DL380 Gen10 Plus with NVIDIA A40 GPUs and KubeVirt." />
+<link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+<div class="layout">
+
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">A40</div>
+      <div>
+        <div class="title">A40 K8s Lab</div>
+        <div class="subtitle">3× DL380 · KubeVirt</div>
+      </div>
+    </div>
+
+    <div class="nav-group-label">Getting Started</div>
+    <nav class="nav">
+      <a href="index.html" class="active"><span class="num">0</span>Overview</a>
+    </nav>
+
+    <div class="nav-group-label">Foundation</div>
+    <nav class="nav">
+      <a href="a40.html"><span class="num">1</span>The A40 GPU</a>
+      <a href="architecture.html"><span class="num">2</span>Cluster Architecture</a>
+      <a href="ha.html"><span class="num">3</span>High Availability</a>
+    </nav>
+
+    <div class="nav-group-label">GPU on Kubernetes</div>
+    <nav class="nav">
+      <a href="gpu-usage.html"><span class="num">4</span>Using GPU Resources</a>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <div class="content">
+
+      <section class="hero">
+        <span class="eyebrow">Lab Reference Build</span>
+        <h1>A Kubernetes GPU lab on 3× DL380 Gen10 Plus + NVIDIA A40</h1>
+        <p class="lead">
+          A practical, opinionated reference for standing up a small but capable
+          Kubernetes cluster for AI/ML and graphics workloads — virtualized with
+          KubeVirt, hardened with HA, and tuned to squeeze every TFLOP out of
+          your six NVIDIA A40s.
+        </p>
+        <a class="cta" href="a40.html">Start with the A40 →</a>
+        <a class="cta ghost" href="gpu-usage.html">Jump to GPU usage</a>
+      </section>
+
+      <h2>Your hardware at a glance</h2>
+      <div class="card-grid">
+        <div class="card">
+          <div class="label">Compute Nodes</div>
+          <div class="value">3 × DL380 Gen10+</div>
+          <div class="desc">Dual-socket 3rd-gen Xeon Scalable (Ice Lake), up to 8 TB DDR4-3200.</div>
+        </div>
+        <div class="card">
+          <div class="label">GPUs</div>
+          <div class="value">6 × NVIDIA A40</div>
+          <div class="desc">48 GB GDDR6 ECC each — 288 GB of GPU memory across the cluster.</div>
+        </div>
+        <div class="card">
+          <div class="label">Aggregate FP32</div>
+          <div class="value">~224 TFLOPS</div>
+          <div class="desc">Six A40s at 37.4 TFLOPS FP32 each; ~898 TFLOPS at TF32 with sparsity.</div>
+        </div>
+        <div class="card">
+          <div class="label">Virtualization</div>
+          <div class="value">KubeVirt</div>
+          <div class="desc">Run VMs and containers on the same cluster, share GPUs via passthrough or vGPU.</div>
+        </div>
+      </div>
+
+      <h2>What this site covers</h2>
+      <div class="feature-grid">
+        <a class="feature" href="a40.html" style="color:inherit">
+          <div class="icon">◆</div>
+          <h3>1 · The A40 GPU</h3>
+          <p>Ampere architecture, why an A40 is different from a gaming Ampere, FP32/TF32/Tensor numbers, and what it's actually good for.</p>
+        </a>
+        <a class="feature" href="architecture.html" style="color:inherit">
+          <div class="icon">▣</div>
+          <h3>2 · Cluster Architecture</h3>
+          <p>Topology for 3 nodes: stacked control plane, networking (Cilium/Calico + Multus), storage (Rook-Ceph), and KubeVirt placement.</p>
+        </a>
+        <a class="feature" href="ha.html" style="color:inherit">
+          <div class="icon">↻</div>
+          <h3>3 · High Availability</h3>
+          <p>etcd quorum on 3 nodes, kube-apiserver VIP with kube-vip, PDBs, live migration, and how to actually survive a node loss.</p>
+        </a>
+        <a class="feature" href="gpu-usage.html" style="color:inherit">
+          <div class="icon">▲</div>
+          <h3>4 · Using GPU Resources</h3>
+          <p>NVIDIA GPU Operator, device plugin, time-slicing, MPS, vGPU vs. PCI passthrough for KubeVirt, and full working manifests.</p>
+        </a>
+      </div>
+
+      <h2>The 30-second build plan</h2>
+      <div class="diagram">┌─────────────────────────────────────────────────────────────────────┐
+│                        A40 K8s Lab — Topology                       │
+├─────────────────────────────────────────────────────────────────────┤
+│                                                                     │
+│   ┌────────────────┐   ┌────────────────┐   ┌────────────────┐      │
+│   │  node-01       │   │  node-02       │   │  node-03       │      │
+│   │  DL380 Gen10+  │   │  DL380 Gen10+  │   │  DL380 Gen10+  │      │
+│   │  cp + worker   │   │  cp + worker   │   │  cp + worker   │      │
+│   │  2× A40        │   │  2× A40        │   │  2× A40        │      │
+│   └───────┬────────┘   └───────┬────────┘   └───────┬────────┘      │
+│           │                    │                    │               │
+│           └──────── kube-vip VIP (HA API) ──────────┘               │
+│                                                                     │
+│   Storage : Rook-Ceph (3× replica)   |   CNI : Cilium + Multus      │
+│   GPU     : NVIDIA GPU Operator      |   VMs : KubeVirt + CDI       │
+└─────────────────────────────────────────────────────────────────────┘</div>
+
+      <h2>Suggested reading order</h2>
+      <ol>
+        <li><a href="a40.html">The A40 GPU</a> — understand what you actually have.</li>
+        <li><a href="architecture.html">Cluster Architecture</a> — lay the foundation.</li>
+        <li><a href="ha.html">High Availability</a> — make it survive.</li>
+        <li><a href="gpu-usage.html">Using GPU Resources</a> — the main event.</li>
+      </ol>
+
+      <div class="callout tip">
+        <div class="label">Lab vs. Production</div>
+        <p>This guide is tuned for a <strong>test/dev lab</strong>: 3 hyperconverged nodes, all running control plane + workloads. For production you'd separate control plane from GPU workers and likely add an external load balancer — the principles still apply.</p>
+      </div>
+
+      <div class="page-nav">
+        <span></span>
+        <a class="next" href="a40.html">
+          <span class="dir">Next →</span>
+          <span class="title">1 · The A40 GPU</span>
+        </a>
+      </div>
+
+      <footer class="foot">
+        A40 K8s Lab Documentation · Built for HPE ProLiant DL380 Gen10 Plus + NVIDIA A40 + KubeVirt.
+      </footer>
+
+    </div>
+  </main>
+</div>
+</body>
+</html>
